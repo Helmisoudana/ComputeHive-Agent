@@ -1,2 +1,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentStatus { Starting, Registering, Connected, Disconnected, Stopping, Stopped }
+pub enum AgentStatus {
+    Starting,
+    Registering,
+    Connected,
+    Disconnected,
+    Stopping,
+    Stopped,
+}

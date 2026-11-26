@@ -1,0 +1,157 @@
+// PROTO DE TRAVAIL : à aligner avec ton vrai worker.proto (noms / numéros de champs).
+syntax = "proto3";
+package worker;
+
+service WorkerService {
+  rpc Session(stream AgentMessage) returns (stream ServerMessage);
+}
+
+message JobRef {
+  string job_id = 1;
+  int64 attempt_id = 2;
+  int64 fencing_token = 3;
+}
+
+message GpuInfo {
+  uint32 index = 1;
+  string name = 2;
+  uint64 memory_total_bytes = 3;
+}
+
+message Register {
+  string agent_id = 1;
+  string hostname = 2;
+  string os = 3;
+  string cpu_model = 4;
+  uint32 cpu_cores = 5;
+  uint64 total_ram_bytes = 6;
+  repeated GpuInfo gpus = 7;
+  string p2p_host = 8;
+  uint32 p2p_port = 9;
+  repeated JobRef active_jobs = 10;
+}
+
+message Heartbeat {
+  float cpu_usage = 1;
+  uint64 ram_used = 2;
+  uint64 ram_available = 3;
+  repeated float gpu_usage = 4;
+  repeated uint64 gpu_mem_used = 5;
+  repeated JobRef active_jobs = 6;
+}
+
+message Progress {
+  JobRef job = 1;
+  int32 epoch = 2;
+  int64 step = 3;
+  double loss = 4;
+  bool has_loss = 5;
+}
+
+message CheckpointSaved {
+  JobRef job = 1;
+  int32 epoch = 2;
+  int64 step = 3;
+  string artifact_id = 4;
+  string sha256 = 5;
+  uint64 size_bytes = 6;
+  string holder_agent_id = 7;
+}
+
+message ResultArtifact {
+  string artifact_id = 1;
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+  string holder_agent_id = 4;
+}
+
+message Finished {
+  JobRef job = 1;
+  string status = 2; // completed | failed | stopped | fenced | interrupted
+  string message = 3;
+  ResultArtifact result = 4;
+}
+
+message CommandAck {
+  string command_id = 1;
+  bool accepted = 2;
+  string reason = 3;
+}
+
+message AgentMessage {
+  string message_id = 1;
+  oneof payload {
+    Register register = 2;
+    Heartbeat heartbeat = 3;
+    Progress progress = 4;
+    CheckpointSaved checkpoint_saved = 5;
+    Finished finished = 6;
+    CommandAck command_ack = 7;
+  }
+}
+
+message Registered {
+  int64 heartbeat_interval_ms = 1;
+  int64 lease_ms = 2;
+}
+
+message ArtifactSource {
+  string artifact_id = 1;
+  string agent_addr = 2; // host:port P2P du détenteur
+  string sha256 = 3;
+  uint64 size_bytes = 4;
+  string ticket = 5;
+  string kind = 6; // script | dataset | checkpoint
+  string file_name = 7;
+}
+
+message Sink {
+  string agent_id = 1;
+  string addr = 2;
+  string ticket = 3; // ticket PUT (checkpoints + résultats)
+}
+
+message LaunchJob {
+  string command_id = 1;
+  string job_id = 2;
+  int64 attempt_id = 3;
+  int64 fencing_token = 4;
+  int64 lease_ms = 5;
+  string entrypoint = 6;
+  repeated string arguments = 7;
+  map<string, string> environment = 8;
+  repeated uint32 gpu_indices = 9;
+  int32 total_epochs = 10;
+  repeated ArtifactSource sources = 11;
+  ArtifactSource resume = 12;
+  Sink sink = 13;
+  int64 max_runtime_secs = 14;
+}
+
+message StopJob {
+  string command_id = 1;
+  string job_id = 2;
+  int64 attempt_id = 3;
+  string reason = 4; // cancelled | stale_attempt | reassigned
+  bool checkpoint_first = 5;
+}
+
+message TriggerCheckpoint {
+  string command_id = 1;
+  string job_id = 2;
+  int64 attempt_id = 3;
+}
+
+message Ack {
+  string message_id = 1;
+}
+
+message ServerMessage {
+  oneof payload {
+    Registered registered = 1;
+    LaunchJob launch_job = 2;
+    StopJob stop_job = 3;
+    TriggerCheckpoint trigger_checkpoint = 4;
+    Ack ack = 5;
+  }
+}
