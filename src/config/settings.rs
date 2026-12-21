@@ -8,7 +8,12 @@ pub struct Config {
         default_value = "http://127.0.0.1:9090"
     )]
     pub server_url: String,
-    #[arg(long, env = "COMPUTEHIVE_AGENTS_TOKEN", default_value = "", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "COMPUTEHIVE_AGENTS_TOKEN",
+        default_value = "",
+        hide_env_values = true
+    )]
     pub agents_token: String,
     #[arg(long, env = "AGENT_DATA_DIR", default_value = "./agent-data")]
     pub data_dir: PathBuf,

@@ -1,15 +1,19 @@
-//! État partagé de l'application. Ne dépend que des ports (jamais d'un adaptateur concret).
+//! État partagé de l'application.
+//! Ne dépend que des ports (jamais d'un adaptateur concret).
+
 use crate::application::ports::*;
 use crate::config::Config;
 use crate::domain::*;
+
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex,
     },
     time::Instant,
 };
+
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
@@ -47,6 +51,7 @@ pub struct AppContext {
     pub cfg: Config,
     pub agent_id: String,
     pub info: MachineInfo,
+
     pub store: Arc<dyn PersistencePort>,
     pub monitor: Arc<dyn MonitorPort>,
     pub transfer: Arc<dyn TransferPort>,
@@ -55,9 +60,15 @@ pub struct AppContext {
     pub checkpoints: Arc<dyn CheckpointPort>,
     pub artifacts: Arc<dyn ArtifactPort>,
     pub server: Arc<dyn ServerPort>,
+
     pub tx: Mutex<Option<mpsc::Sender<Envelope>>>,
+
+    /// Vrai uniquement après réception du message Registered.
+    pub registered: AtomicBool,
+
     pub jobs: Mutex<HashMap<String, JobHandle>>,
     pub last_ack: Mutex<Instant>,
+
     pub hb_ms: AtomicI64,
     pub lease_ms: AtomicI64,
 }
@@ -68,6 +79,7 @@ impl AppContext {
             cfg,
             agent_id,
             info,
+
             store: p.store,
             monitor: p.monitor,
             transfer: p.transfer,
@@ -76,35 +88,49 @@ impl AppContext {
             checkpoints: p.checkpoints,
             artifacts: p.artifacts,
             server: p.server,
+
             tx: Mutex::new(None),
+
+            registered: AtomicBool::new(false),
+
             jobs: Mutex::new(HashMap::new()),
             last_ack: Mutex::new(Instant::now()),
+
             hb_ms: AtomicI64::new(5000),
             lease_ms: AtomicI64::new(30_000),
         })
     }
 
+    /// Vérifie si le canal gRPC est ouvert.
     pub fn is_connected(&self) -> bool {
         self.tx.lock().unwrap().is_some()
     }
 
+    /// Vérifie si le serveur a enregistré l'agent.
+    pub fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
+    }
+
     fn try_send(&self, env: Envelope) {
         let tx = self.tx.lock().unwrap().clone();
+
         if let Some(tx) = tx {
             let _ = tx.try_send(env);
         }
     }
 
-    /// Message persisté en outbox (SQLite) jusqu'à l'ACK serveur.
+    /// Message persisté en outbox jusqu'à l'ACK serveur.
     pub fn durable(&self, msg: AgentMsg) {
         let env = Envelope::new(msg);
+
         if let Err(e) = self.store.outbox_push(&env) {
             error!("outbox: {e:#}");
         }
+
         self.try_send(env);
     }
 
-    /// Message éphémère (progression, heartbeat).
+    /// Message éphémère.
     pub fn volatile(&self, msg: AgentMsg) {
         self.try_send(Envelope::new(msg));
     }
@@ -129,7 +155,7 @@ impl AppContext {
             .collect()
     }
 
-    /// Enregistre le résultat (idempotence) puis envoie l'ACK de commande en durable.
+    /// Enregistre le résultat puis envoie l'ACK durable.
     pub fn ack(&self, id: &str, ctype: &str, ok: bool, reason: &str) {
         if let Err(e) = self
             .store
@@ -137,6 +163,7 @@ impl AppContext {
         {
             error!("command_record: {e:#}");
         }
+
         self.durable(AgentMsg::CommandAck {
             command_id: id.to_string(),
             accepted: ok,
@@ -144,9 +171,10 @@ impl AppContext {
         });
     }
 
-    /// Libère l'emplacement du job si c'est bien cette tentative qui l'occupe.
+    /// Libère l'emplacement si c'est la bonne tentative.
     pub fn release_job(&self, job_id: &str, attempt_id: i64) {
         let mut jobs = self.jobs.lock().unwrap();
+
         if jobs
             .get(job_id)
             .map(|h| h.attempt_id == attempt_id)

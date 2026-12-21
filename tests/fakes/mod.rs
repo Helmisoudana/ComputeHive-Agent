@@ -63,7 +63,10 @@ pub async fn build_ctx(cfg: &Config) -> Arc<AppContext> {
             workspace: Arc::new(FsWorkspace::new(cfg.work_dir())),
             checkpoints: Arc::new(FsCheckpoints::new(store.clone())),
             artifacts: Arc::new(FsArtifacts::new(cfg.clone(), store.clone())),
-            server: Arc::new(GrpcServer::new(cfg.server_url.clone(), cfg.agents_token.clone())),
+            server: Arc::new(GrpcServer::new(
+                cfg.server_url.clone(),
+                cfg.agents_token.clone(),
+            )),
         },
     )
 }

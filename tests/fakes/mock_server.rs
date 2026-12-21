@@ -2,7 +2,10 @@ use rust_agent::infrastructure::grpc::pb::{
     self,
     worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
 };
-use std::{net::SocketAddr, sync::{Arc, Mutex}};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
@@ -10,7 +13,10 @@ use tonic::{transport::Server, Request, Response, Status, Streaming};
 pub type Scenario = Box<dyn FnMut(&pb::AgentMessage) -> Vec<pb::ServerCommand> + Send>;
 pub type Received = Arc<Mutex<Vec<pb::AgentMessage>>>;
 
-struct Mock { received: Received, scenario: Arc<Mutex<Scenario>> }
+struct Mock {
+    received: Received,
+    scenario: Arc<Mutex<Scenario>>,
+}
 
 #[tonic::async_trait]
 impl WorkerGateway for Mock {
@@ -33,7 +39,9 @@ impl WorkerGateway for Mock {
                     callback(&message)
                 };
                 for output in outputs {
-                    if tx.send(Ok(output)).await.is_err() { return; }
+                    if tx.send(Ok(output)).await.is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -56,7 +64,10 @@ pub async fn start(scenario: Scenario) -> (SocketAddr, Received) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received: Received = Arc::new(Mutex::new(Vec::new()));
-    let mock = Mock { received: received.clone(), scenario: Arc::new(Mutex::new(scenario)) };
+    let mock = Mock {
+        received: received.clone(),
+        scenario: Arc::new(Mutex::new(scenario)),
+    };
     tokio::spawn(async move {
         let _ = Server::builder()
             .add_service(WorkerGatewayServer::new(mock))

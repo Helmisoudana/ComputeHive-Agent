@@ -1,4 +1,3 @@
-
 use super::pb;
 use crate::domain::*;
 
@@ -35,17 +34,13 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
                 .map(|gpu| pb::GpuInfo {
                     index: gpu.index as i32,
                     name: gpu.name,
-                    memory_total_mb:
-                    (gpu.memory_total_bytes / MB) as i64,
+                    memory_total_mb: (gpu.memory_total_bytes / MB) as i64,
                     driver_version: String::new(),
                     cuda_version: String::new(),
                 })
                 .collect();
 
-            let running = active_jobs
-                .into_iter()
-                .map(running)
-                .collect();
+            let running = active_jobs.into_iter().map(running).collect();
 
             P::Register(pb::Register {
                 agent_id,
@@ -62,8 +57,7 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
 
                 cpu_cores: info.cpu_cores as i32,
 
-                ram_total_mb:
-                (info.total_ram_bytes / MB) as i64,
+                ram_total_mb: (info.total_ram_bytes / MB) as i64,
 
                 gpus,
 
@@ -83,18 +77,14 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
             telemetry,
             active_jobs,
         } => {
-            let running = active_jobs
-                .into_iter()
-                .map(running)
-                .collect();
+            let running = active_jobs.into_iter().map(running).collect();
 
             P::Heartbeat(pb::Heartbeat {
                 gpus: Vec::new(),
 
                 cpu_percent: telemetry.cpu_usage as f64,
 
-                ram_free_mb:
-                (telemetry.ram_available / MB) as i64,
+                ram_free_mb: (telemetry.ram_available / MB) as i64,
 
                 running,
             })
@@ -104,20 +94,15 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
         // PROGRESS
         // -------------------------------------------------
         AgentMsg::Progress {
-            job,
+            job, epoch, loss, ..
+        } => P::Progress(pb::Progress {
+            job_id: job.job_id,
+            attempt_id: job.attempt_id,
             epoch,
-            loss,
-            ..
-        } => {
-            P::Progress(pb::Progress {
-                job_id: job.job_id,
-                attempt_id: job.attempt_id,
-                epoch,
-                total_epochs: 0,
-                loss: loss.unwrap_or(0.0),
-                percent: 0.0,
-            })
-        }
+            total_epochs: 0,
+            loss: loss.unwrap_or(0.0),
+            percent: 0.0,
+        }),
 
         // -------------------------------------------------
         // CHECKPOINT SAVED
@@ -129,16 +114,14 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
             sha256,
             size_bytes,
             ..
-        } => {
-            P::CheckpointSaved(pb::CheckpointSaved {
-                job_id: job.job_id,
-                attempt_id: job.attempt_id,
-                epoch,
-                storage_key: artifact_id,
-                sha256,
-                size_bytes: size_bytes as i64,
-            })
-        }
+        } => P::CheckpointSaved(pb::CheckpointSaved {
+            job_id: job.job_id,
+            attempt_id: job.attempt_id,
+            epoch,
+            storage_key: artifact_id,
+            sha256,
+            size_bytes: size_bytes as i64,
+        }),
 
         // -------------------------------------------------
         // FINISHED
@@ -150,27 +133,17 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
             ..
         } => {
             let outcome = match status.as_str() {
-                "completed" | "succeeded" => {
-                    pb::Outcome::Succeeded
-                }
+                "completed" | "succeeded" => pb::Outcome::Succeeded,
 
-                "failed" => {
-                    pb::Outcome::Failed
-                }
+                "failed" => pb::Outcome::Failed,
 
-                "stopped" => {
-                    pb::Outcome::Stopped
-                }
+                "stopped" => pb::Outcome::Stopped,
 
                 // Fenced et Interrupted ne sont pas
                 // des variantes de Outcome dans le protocole.
-                "fenced" | "interrupted" => {
-                    pb::Outcome::Unspecified
-                }
+                "fenced" | "interrupted" => pb::Outcome::Unspecified,
 
-                _ => {
-                    pb::Outcome::Unspecified
-                }
+                _ => pb::Outcome::Unspecified,
             };
 
             let error = if outcome == pb::Outcome::Failed {
@@ -196,13 +169,11 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
             command_id,
             accepted,
             reason,
-        } => {
-            P::CommandAck(pb::CommandAck {
-                command_id,
-                accepted,
-                reason,
-            })
-        }
+        } => P::CommandAck(pb::CommandAck {
+            command_id,
+            accepted,
+            reason,
+        }),
     };
 
     pb::AgentMessage {
@@ -212,9 +183,7 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
 }
 
 /// Convertit un message Serveur -> Agent.
-pub fn from_pb(
-    message: pb::ServerCommand,
-) -> Option<ServerMsg> {
+pub fn from_pb(message: pb::ServerCommand) -> Option<ServerMsg> {
     use pb::server_command::Payload as P;
 
     let command_id = message.command_id;
@@ -223,19 +192,11 @@ pub fn from_pb(
         // -------------------------------------------------
         // REGISTERED
         // -------------------------------------------------
-        P::Registered(registered) => {
-            ServerMsg::Registered {
-                heartbeat_interval_ms:
-                i64::from(
-                    registered.heartbeat_interval_seconds
-                ) * 1000,
+        P::Registered(registered) => ServerMsg::Registered {
+            heartbeat_interval_ms: i64::from(registered.heartbeat_interval_seconds) * 1000,
 
-                lease_ms:
-                i64::from(
-                    registered.lease_ttl_seconds
-                ) * 1000,
-            }
-        }
+            lease_ms: i64::from(registered.lease_ttl_seconds) * 1000,
+        },
 
         // -------------------------------------------------
         // LAUNCH
@@ -243,17 +204,12 @@ pub fn from_pb(
         P::Launch(launch) => {
             let params = launch.params;
 
-            let total_epochs = params
-                .as_ref()
-                .map(|p| p.epochs)
-                .unwrap_or(0);
+            let total_epochs = params.as_ref().map(|p| p.epochs).unwrap_or(0);
 
             let gpu_indices = launch
                 .gpu_indices
                 .into_iter()
-                .filter_map(|index| {
-                    u32::try_from(index).ok()
-                })
+                .filter_map(|index| u32::try_from(index).ok())
                 .collect();
 
             ServerMsg::Launch(LaunchJob {
@@ -285,21 +241,13 @@ pub fn from_pb(
         // -------------------------------------------------
         P::Stop(stop) => {
             let reason = match stop.reason() {
-                pb::StopReason::Cancelled => {
-                    "cancelled"
-                }
+                pb::StopReason::Cancelled => "cancelled",
 
-                pb::StopReason::StaleAttempt => {
-                    "stale_attempt"
-                }
+                pb::StopReason::StaleAttempt => "stale_attempt",
 
-                pb::StopReason::Reassigned => {
-                    "reassigned"
-                }
+                pb::StopReason::Reassigned => "reassigned",
 
-                pb::StopReason::Unspecified => {
-                    "unspecified"
-                }
+                pb::StopReason::Unspecified => "unspecified",
             };
 
             ServerMsg::Stop(StopJob {
@@ -314,12 +262,10 @@ pub fn from_pb(
         // -------------------------------------------------
         // CHECKPOINT
         // -------------------------------------------------
-        P::Checkpoint(checkpoint) => {
-            ServerMsg::Checkpoint(TriggerCheckpoint {
-                command_id,
-                job_id: checkpoint.job_id,
-                attempt_id: checkpoint.attempt_id,
-            })
-        }
+        P::Checkpoint(checkpoint) => ServerMsg::Checkpoint(TriggerCheckpoint {
+            command_id,
+            job_id: checkpoint.job_id,
+            attempt_id: checkpoint.attempt_id,
+        }),
     })
 }

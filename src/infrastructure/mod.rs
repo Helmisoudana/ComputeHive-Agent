@@ -6,3 +6,4 @@ pub mod p2p;
 pub mod process;
 pub mod security;
 pub mod storage;
+pub mod tray;

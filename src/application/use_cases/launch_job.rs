@@ -1,4 +1,3 @@
-
 //! Lancement d'un job : idempotence, validation, admission (slots/GPU), puis supervision.
 
 use crate::application::context::{AppContext, JobCtl, JobHandle};
@@ -67,11 +66,7 @@ fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
 
 /// Ok(true) = nouvelle tentative admise.
 /// Ok(false) = même tentative déjà en cours.
-pub fn admit(
-    ctx: &AppContext,
-    l: &LaunchJob,
-    ctl: mpsc::Sender<JobCtl>,
-) -> Result<bool, String> {
+pub fn admit(ctx: &AppContext, l: &LaunchJob, ctl: mpsc::Sender<JobCtl>) -> Result<bool, String> {
     let mut jobs = ctx.jobs.lock().unwrap();
 
     if let Some(h) = jobs.get(&l.job_id) {
@@ -120,11 +115,7 @@ pub fn admit(
 
 /// Le superviseur tourne dans sa propre tâche.
 /// S'il panique, l'emplacement est libéré et la fin est annoncée.
-fn spawn_supervised(
-    ctx: &Arc<AppContext>,
-    l: LaunchJob,
-    ctl_rx: mpsc::Receiver<JobCtl>,
-) {
+fn spawn_supervised(ctx: &Arc<AppContext>, l: LaunchJob, ctl_rx: mpsc::Receiver<JobCtl>) {
     let me = ctx.clone();
 
     tokio::spawn(async move {
@@ -137,10 +128,7 @@ fn spawn_supervised(
         let worker = tokio::spawn(run_job::run_job(me.clone(), l, ctl_rx));
 
         if let Err(e) = worker.await {
-            error!(
-                "superviseur du job {} interrompu: {e}",
-                jref.job_id
-            );
+            error!("superviseur du job {} interrompu: {e}", jref.job_id);
 
             let _ = me.store.job_remove(&jref.job_id);
 

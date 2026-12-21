@@ -22,6 +22,7 @@ clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
+ksni = { version = "0.3", features = ["tokio"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [build-dependencies]
@@ -48,3 +49,5 @@ path = "tests/unit/app.rs"
 [[test]]
 name = "e2e"
 path = "tests/integration/e2e.rs"
+
+
