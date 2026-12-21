@@ -4,6 +4,7 @@ use crate::domain::*;
 use std::sync::{atomic::Ordering, Arc};
 use tracing::info;
 
+
 pub fn build_registration(ctx: &AppContext) -> Envelope {
     Envelope::new(AgentMsg::Register {
         agent_id: ctx.agent_id.clone(),
@@ -13,6 +14,7 @@ pub fn build_registration(ctx: &AppContext) -> Envelope {
         active_jobs: ctx.active_refs(),
     })
 }
+
 
 /// Le serveur a accepté la session : on applique ses paramètres et on rejoue l'outbox.
 pub fn on_registered(ctx: &Arc<AppContext>, heartbeat_interval_ms: i64, lease_ms: i64) {

@@ -1,157 +1,179 @@
-// PROTO DE TRAVAIL : à aligner avec ton vrai worker.proto (noms / numéros de champs).
-syntax = "proto3";
-package worker;
+// Contrat ComputeHive entre le serveur et l'agent (worker), version 1.
+//
+// Seule source de vérité entre les deux programmes : le serveur (Java) et l'agent (Rust)
+// génèrent leur code depuis ce fichier. Toute modification passe par une PR relue par
+// les deux membres du binôme. Règles de compatibilité : ne jamais réutiliser ni renuméroter
+// un champ ; un champ supprimé devient `reserved`.
+// Explications : docs/worker-protocol.md.
 
-service WorkerService {
-  rpc Session(stream AgentMessage) returns (stream ServerMessage);
+syntax = "proto3";
+
+package computehive.worker.v1;
+
+option java_multiple_files = true;
+option java_package = "tn.eniso.computehive.contracts.worker.v1";
+
+// L'agent ouvre le stream. Le serveur répond sur le même stream.
+service WorkerGateway {
+  rpc Communicate(stream AgentMessage) returns (stream ServerCommand);
 }
 
-message JobRef {
-  string job_id = 1;
-  int64 attempt_id = 2;
-  int64 fencing_token = 3;
+// ───────────────────────── Agent → Serveur ─────────────────────────
+
+message AgentMessage {
+  // Identifiant unique du message, généré par l'agent.
+  // Permet au serveur d'ignorer un message renvoyé deux fois par l'outbox.
+  string message_id = 1;
+
+  oneof payload {
+    Register        register         = 10;
+    Heartbeat       heartbeat        = 11;
+    Progress        progress         = 12;
+    CheckpointSaved checkpoint_saved = 13;
+    Finished        finished         = 14;
+    CommandAck      command_ack      = 15;
+  }
+}
+
+// Premier message envoyé sur chaque nouveau stream (y compris après une reconnexion).
+message Register {
+  string agent_id      = 1;  // identifiant stable, généré une fois et conservé par l'agent
+  string name          = 2;  // ex. "labo-pc-12"
+  string agent_version = 3;
+  string os            = 4;  // "linux" | "windows"
+  int32  cpu_cores     = 5;
+  int64  ram_total_mb  = 6;
+  repeated GpuInfo gpus = 7; // vide = worker CPU
+  Capabilities capabilities = 8;
+  repeated RunningJob running = 9;  // jobs en cours sur ce PC (resynchronisation)
 }
 
 message GpuInfo {
-  uint32 index = 1;
-  string name = 2;
-  uint64 memory_total_bytes = 3;
+  int32  index           = 1;
+  string name            = 2;  // ex. "NVIDIA GeForce RTX 3060"
+  int64  memory_total_mb = 3;
+  string driver_version  = 4;
+  string cuda_version    = 5;
 }
 
-message Register {
-  string agent_id = 1;
-  string hostname = 2;
-  string os = 3;
-  string cpu_model = 4;
-  uint32 cpu_cores = 5;
-  uint64 total_ram_bytes = 6;
-  repeated GpuInfo gpus = 7;
-  string p2p_host = 8;
-  uint32 p2p_port = 9;
-  repeated JobRef active_jobs = 10;
+message Capabilities {
+  bool cuda       = 1;
+  bool containers = 2;
 }
 
 message Heartbeat {
-  float cpu_usage = 1;
-  uint64 ram_used = 2;
-  uint64 ram_available = 3;
-  repeated float gpu_usage = 4;
-  repeated uint64 gpu_mem_used = 5;
-  repeated JobRef active_jobs = 6;
+  repeated GpuSample gpus    = 1;
+  double             cpu_percent = 2;
+  int64              ram_free_mb = 3;
+  repeated RunningJob running    = 4;  // permet au serveur de détecter un job fantôme
+}
+
+message GpuSample {
+  int32 index               = 1;
+  int64 memory_free_mb      = 2;
+  int32 utilization_percent = 3;
+  int32 temperature_c       = 4;
+}
+
+message RunningJob {
+  string job_id     = 1;
+  int64  attempt_id = 2;
 }
 
 message Progress {
-  JobRef job = 1;
-  int32 epoch = 2;
-  int64 step = 3;
-  double loss = 4;
-  bool has_loss = 5;
+  string job_id       = 1;
+  int64  attempt_id   = 2;
+  int32  epoch        = 3;  // epoch d'entraînement
+  int32  total_epochs = 4;
+  double loss         = 5;
+  double percent      = 6;
 }
 
+// Envoyé APRÈS que le fichier de checkpoint a été déposé (voir §8).
 message CheckpointSaved {
-  JobRef job = 1;
-  int32 epoch = 2;
-  int64 step = 3;
-  string artifact_id = 4;
-  string sha256 = 5;
-  uint64 size_bytes = 6;
-  string holder_agent_id = 7;
-}
-
-message ResultArtifact {
-  string artifact_id = 1;
-  string sha256 = 2;
-  uint64 size_bytes = 3;
-  string holder_agent_id = 4;
+  string job_id      = 1;
+  int64  attempt_id  = 2;
+  int32  epoch       = 3;
+  string storage_key = 4;
+  string sha256      = 5;
+  int64  size_bytes  = 6;
 }
 
 message Finished {
-  JobRef job = 1;
-  string status = 2; // completed | failed | stopped | fenced | interrupted
-  string message = 3;
-  ResultArtifact result = 4;
+  string  job_id      = 1;
+  int64   attempt_id  = 2;
+  Outcome outcome     = 3;
+  double  accuracy    = 4;  // si SUCCEEDED
+  string  error       = 5;  // si FAILED
+  int32   last_checkpoint_epoch = 6;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  SUCCEEDED           = 1;
+  FAILED              = 2;  // le script a échoué (y compris après les relances locales)
+  STOPPED             = 3;  // arrêté suite à un StopJob
 }
 
 message CommandAck {
   string command_id = 1;
-  bool accepted = 2;
-  string reason = 3;
+  bool   accepted   = 2;
+  string reason     = 3;  // si refusé (ex. "GPU déjà occupé", "disque plein")
 }
 
-message AgentMessage {
-  string message_id = 1;
+// ───────────────────────── Serveur → Agent ─────────────────────────
+
+message ServerCommand {
+  // Identifiant unique de l'ordre. L'agent ne l'exécute qu'une fois.
+  string command_id = 1;
+
   oneof payload {
-    Register register = 2;
-    Heartbeat heartbeat = 3;
-    Progress progress = 4;
-    CheckpointSaved checkpoint_saved = 5;
-    Finished finished = 6;
-    CommandAck command_ack = 7;
+    Registered        registered = 10;
+    LaunchJob         launch     = 11;
+    StopJob           stop       = 12;
+    TriggerCheckpoint checkpoint = 13;
   }
 }
 
+// Réponse à Register : le serveur fixe les règles du jeu.
 message Registered {
-  int64 heartbeat_interval_ms = 1;
-  int64 lease_ms = 2;
-}
-
-message ArtifactSource {
-  string artifact_id = 1;
-  string agent_addr = 2; // host:port P2P du détenteur
-  string sha256 = 3;
-  uint64 size_bytes = 4;
-  string ticket = 5;
-  string kind = 6; // script | dataset | checkpoint
-  string file_name = 7;
-}
-
-message Sink {
-  string agent_id = 1;
-  string addr = 2;
-  string ticket = 3; // ticket PUT (checkpoints + résultats)
+  string machine_id                 = 1;
+  int32  heartbeat_interval_seconds = 2;  // 10 par défaut
+  int32  lease_ttl_seconds          = 3;  // 30 par défaut : délai au-delà duquel la machine est DEAD
 }
 
 message LaunchJob {
-  string command_id = 1;
-  string job_id = 2;
-  int64 attempt_id = 3;
-  int64 fencing_token = 4;
-  int64 lease_ms = 5;
-  string entrypoint = 6;
-  repeated string arguments = 7;
-  map<string, string> environment = 8;
-  repeated uint32 gpu_indices = 9;
-  int32 total_epochs = 10;
-  repeated ArtifactSource sources = 11;
-  ArtifactSource resume = 12;
-  Sink sink = 13;
-  int64 max_runtime_secs = 14;
+  string    job_id      = 1;
+  int64     attempt_id  = 2;
+  string    job_type    = 3;  // type prédéfini, ex. "MNIST_TRAIN"
+  JobParams params      = 4;
+  repeated int32 gpu_indices = 5;
+  int32  resume_from_epoch      = 6;  // 0 = démarrage depuis zéro
+  string resume_checkpoint_key  = 7;
+  string resume_checkpoint_sha256 = 8;
+}
+
+message JobParams {
+  int32  epochs        = 1;
+  double learning_rate = 2;
+  int32  batch_size    = 3;
 }
 
 message StopJob {
-  string command_id = 1;
-  string job_id = 2;
-  int64 attempt_id = 3;
-  string reason = 4; // cancelled | stale_attempt | reassigned
-  bool checkpoint_first = 5;
+  string     job_id           = 1;
+  int64      attempt_id       = 2;
+  StopReason reason           = 3;
+  bool       checkpoint_first = 4;  // true = sauvegarder avant d'arrêter
+}
+
+enum StopReason {
+  STOP_REASON_UNSPECIFIED = 0;
+  CANCELLED               = 1;  // l'utilisateur a annulé le job
+  STALE_ATTEMPT           = 2;  // tentative périmée (fencing)
+  REASSIGNED              = 3;  // le serveur déplace le job
 }
 
 message TriggerCheckpoint {
-  string command_id = 1;
-  string job_id = 2;
-  int64 attempt_id = 3;
-}
-
-message Ack {
-  string message_id = 1;
-}
-
-message ServerMessage {
-  oneof payload {
-    Registered registered = 1;
-    LaunchJob launch_job = 2;
-    StopJob stop_job = 3;
-    TriggerCheckpoint trigger_checkpoint = 4;
-    Ack ack = 5;
-  }
+  string job_id     = 1;
+  int64  attempt_id = 2;
 }

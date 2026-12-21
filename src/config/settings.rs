@@ -5,9 +5,11 @@ pub struct Config {
     #[arg(
         long,
         env = "AGENT_SERVER_URL",
-        default_value = "http://127.0.0.1:50051"
+        default_value = "http://127.0.0.1:9090"
     )]
     pub server_url: String,
+    #[arg(long, env = "COMPUTEHIVE_AGENTS_TOKEN", default_value = "", hide_env_values = true)]
+    pub agents_token: String,
     #[arg(long, env = "AGENT_DATA_DIR", default_value = "./agent-data")]
     pub data_dir: PathBuf,
     #[arg(long, env = "AGENT_P2P_BIND", default_value = "0.0.0.0:7000")]

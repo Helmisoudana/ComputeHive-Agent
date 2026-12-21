@@ -83,7 +83,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         workspace: Arc::new(FsWorkspace::new(cfg.work_dir())),
         checkpoints: Arc::new(FsCheckpoints::new(store.clone())),
         artifacts: Arc::new(FsArtifacts::new(cfg.clone(), store.clone())),
-        server: Arc::new(GrpcServer::new(cfg.server_url.clone())),
+        server: Arc::new(GrpcServer::new(cfg.server_url.clone(), cfg.agents_token.clone())),
     };
     let ctx = AppContext::new(cfg.clone(), agent_id.clone(), info, ports);
     info!("agent {agent_id} démarré");
@@ -121,6 +121,9 @@ pub async fn run(cfg: Config) -> Result<()> {
 
 pub async fn status(cfg: Config) -> Result<()> {
     std::fs::create_dir_all(&cfg.data_dir)?;
+    if cfg.agents_token.trim().is_empty() {
+        bail!("COMPUTEHIVE_AGENTS_TOKEN ne doit pas être vide");
+    }
     let store = open_store(&cfg)?;
     let id = load_identity(&cfg.data_dir)?;
     let info = SysMonitor::new().info().await;

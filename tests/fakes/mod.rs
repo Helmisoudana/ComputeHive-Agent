@@ -26,6 +26,7 @@ pub fn free_port() -> u16 {
 pub fn test_config(dir: &Path, server_url: &str) -> Config {
     Config {
         server_url: server_url.to_string(),
+        agents_token: "test-token".into(),
         data_dir: dir.join("agent-data"),
         p2p_bind: format!("127.0.0.1:{}", free_port()),
         p2p_advertise_host: "127.0.0.1".into(),
@@ -62,7 +63,7 @@ pub async fn build_ctx(cfg: &Config) -> Arc<AppContext> {
             workspace: Arc::new(FsWorkspace::new(cfg.work_dir())),
             checkpoints: Arc::new(FsCheckpoints::new(store.clone())),
             artifacts: Arc::new(FsArtifacts::new(cfg.clone(), store.clone())),
-            server: Arc::new(GrpcServer::new(cfg.server_url.clone())),
+            server: Arc::new(GrpcServer::new(cfg.server_url.clone(), cfg.agents_token.clone())),
         },
     )
 }

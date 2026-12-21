@@ -1,167 +1,325 @@
-//! Conversions Protobuf <-> domaine.
+
 use super::pb;
 use crate::domain::*;
 
-fn jr_pb(j: JobRef) -> pb::JobRef {
-    pb::JobRef {
-        job_id: j.job_id,
-        attempt_id: j.attempt_id,
-        fencing_token: j.fencing_token,
+const MB: u64 = 1024 * 1024;
+
+/// Convertit une référence de job vers le message Protobuf.
+fn running(job: JobRef) -> pb::RunningJob {
+    pb::RunningJob {
+        job_id: job.job_id,
+        attempt_id: job.attempt_id,
     }
 }
 
-fn src_from(s: pb::ArtifactSource) -> ArtifactSource {
-    ArtifactSource {
-        artifact_id: s.artifact_id,
-        agent_addr: s.agent_addr,
-        sha256: s.sha256,
-        size_bytes: s.size_bytes,
-        ticket: s.ticket,
-        kind: s.kind,
-        file_name: s.file_name,
-    }
-}
-
+/// Convertit un message Agent -> Serveur.
 pub fn to_pb(env: Envelope) -> pb::AgentMessage {
     use pb::agent_message::Payload as P;
+
     let payload = match env.msg {
+        // -------------------------------------------------
+        // REGISTER
+        // -------------------------------------------------
         AgentMsg::Register {
             agent_id,
             info,
-            p2p_host,
-            p2p_port,
             active_jobs,
-        } => P::Register(pb::Register {
-            agent_id,
-            hostname: info.hostname,
-            os: info.os,
-            cpu_model: info.cpu_model,
-            cpu_cores: info.cpu_cores,
-            total_ram_bytes: info.total_ram_bytes,
-            gpus: info
+            ..
+        } => {
+            // Calculer avant de consommer le vecteur GPU.
+            let has_cuda = !info.gpus.is_empty();
+
+            let gpus = info
                 .gpus
                 .into_iter()
-                .map(|g| pb::GpuInfo {
-                    index: g.index,
-                    name: g.name,
-                    memory_total_bytes: g.memory_total_bytes,
+                .map(|gpu| pb::GpuInfo {
+                    index: gpu.index as i32,
+                    name: gpu.name,
+                    memory_total_mb:
+                    (gpu.memory_total_bytes / MB) as i64,
+                    driver_version: String::new(),
+                    cuda_version: String::new(),
                 })
-                .collect(),
-            p2p_host,
-            p2p_port,
-            active_jobs: active_jobs.into_iter().map(jr_pb).collect(),
-        }),
+                .collect();
+
+            let running = active_jobs
+                .into_iter()
+                .map(running)
+                .collect();
+
+            P::Register(pb::Register {
+                agent_id,
+                name: info.hostname,
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+
+                os: if cfg!(windows) {
+                    "windows".to_string()
+                } else if cfg!(target_os = "macos") {
+                    "macos".to_string()
+                } else {
+                    "linux".to_string()
+                },
+
+                cpu_cores: info.cpu_cores as i32,
+
+                ram_total_mb:
+                (info.total_ram_bytes / MB) as i64,
+
+                gpus,
+
+                capabilities: Some(pb::Capabilities {
+                    cuda: has_cuda,
+                    containers: false,
+                }),
+
+                running,
+            })
+        }
+
+        // -------------------------------------------------
+        // HEARTBEAT
+        // -------------------------------------------------
         AgentMsg::Heartbeat {
             telemetry,
             active_jobs,
-        } => P::Heartbeat(pb::Heartbeat {
-            cpu_usage: telemetry.cpu_usage,
-            ram_used: telemetry.ram_used,
-            ram_available: telemetry.ram_available,
-            gpu_usage: telemetry.gpu_usage,
-            gpu_mem_used: telemetry.gpu_mem_used,
-            active_jobs: active_jobs.into_iter().map(jr_pb).collect(),
-        }),
+        } => {
+            let running = active_jobs
+                .into_iter()
+                .map(running)
+                .collect();
+
+            P::Heartbeat(pb::Heartbeat {
+                gpus: Vec::new(),
+
+                cpu_percent: telemetry.cpu_usage as f64,
+
+                ram_free_mb:
+                (telemetry.ram_available / MB) as i64,
+
+                running,
+            })
+        }
+
+        // -------------------------------------------------
+        // PROGRESS
+        // -------------------------------------------------
         AgentMsg::Progress {
             job,
             epoch,
-            step,
             loss,
-        } => P::Progress(pb::Progress {
-            job: Some(jr_pb(job)),
-            epoch,
-            step,
-            loss: loss.unwrap_or(0.0),
-            has_loss: loss.is_some(),
-        }),
+            ..
+        } => {
+            P::Progress(pb::Progress {
+                job_id: job.job_id,
+                attempt_id: job.attempt_id,
+                epoch,
+                total_epochs: 0,
+                loss: loss.unwrap_or(0.0),
+                percent: 0.0,
+            })
+        }
+
+        // -------------------------------------------------
+        // CHECKPOINT SAVED
+        // -------------------------------------------------
         AgentMsg::CheckpointSaved {
             job,
             epoch,
-            step,
             artifact_id,
             sha256,
             size_bytes,
-            holder_agent_id,
-        } => P::CheckpointSaved(pb::CheckpointSaved {
-            job: Some(jr_pb(job)),
-            epoch,
-            step,
-            artifact_id,
-            sha256,
-            size_bytes,
-            holder_agent_id,
-        }),
+            ..
+        } => {
+            P::CheckpointSaved(pb::CheckpointSaved {
+                job_id: job.job_id,
+                attempt_id: job.attempt_id,
+                epoch,
+                storage_key: artifact_id,
+                sha256,
+                size_bytes: size_bytes as i64,
+            })
+        }
+
+        // -------------------------------------------------
+        // FINISHED
+        // -------------------------------------------------
         AgentMsg::Finished {
             job,
             status,
             message,
-            result,
-        } => P::Finished(pb::Finished {
-            job: Some(jr_pb(job)),
-            status,
-            message,
-            result: result.map(|r| pb::ResultArtifact {
-                artifact_id: r.artifact_id,
-                sha256: r.sha256,
-                size_bytes: r.size_bytes,
-                holder_agent_id: r.holder_agent_id,
-            }),
-        }),
+            ..
+        } => {
+            let outcome = match status.as_str() {
+                "completed" | "succeeded" => {
+                    pb::Outcome::Succeeded
+                }
+
+                "failed" => {
+                    pb::Outcome::Failed
+                }
+
+                "stopped" => {
+                    pb::Outcome::Stopped
+                }
+
+                // Fenced et Interrupted ne sont pas
+                // des variantes de Outcome dans le protocole.
+                "fenced" | "interrupted" => {
+                    pb::Outcome::Unspecified
+                }
+
+                _ => {
+                    pb::Outcome::Unspecified
+                }
+            };
+
+            let error = if outcome == pb::Outcome::Failed {
+                message
+            } else {
+                String::new()
+            };
+
+            P::Finished(pb::Finished {
+                job_id: job.job_id,
+                attempt_id: job.attempt_id,
+                outcome: outcome as i32,
+                accuracy: 0.0,
+                error,
+                last_checkpoint_epoch: 0,
+            })
+        }
+
+        // -------------------------------------------------
+        // COMMAND ACK
+        // -------------------------------------------------
         AgentMsg::CommandAck {
             command_id,
             accepted,
             reason,
-        } => P::CommandAck(pb::CommandAck {
-            command_id,
-            accepted,
-            reason,
-        }),
+        } => {
+            P::CommandAck(pb::CommandAck {
+                command_id,
+                accepted,
+                reason,
+            })
+        }
     };
+
     pb::AgentMessage {
         message_id: env.message_id,
         payload: Some(payload),
     }
 }
 
-pub fn from_pb(m: pb::ServerMessage) -> Option<ServerMsg> {
-    use pb::server_message::Payload as P;
-    Some(match m.payload? {
-        P::Registered(r) => ServerMsg::Registered {
-            heartbeat_interval_ms: r.heartbeat_interval_ms,
-            lease_ms: r.lease_ms,
-        },
-        P::LaunchJob(l) => ServerMsg::Launch(LaunchJob {
-            command_id: l.command_id,
-            job_id: l.job_id,
-            attempt_id: l.attempt_id,
-            fencing_token: l.fencing_token,
-            lease_ms: l.lease_ms,
-            entrypoint: l.entrypoint,
-            arguments: l.arguments,
-            env: l.environment,
-            gpu_indices: l.gpu_indices,
-            total_epochs: l.total_epochs,
-            sources: l.sources.into_iter().map(src_from).collect(),
-            resume: l.resume.map(src_from),
-            sink: l.sink.map(|s| Sink {
-                agent_id: s.agent_id,
-                addr: s.addr,
-                ticket: s.ticket,
-            }),
-            max_runtime_secs: l.max_runtime_secs,
-        }),
-        P::StopJob(s) => ServerMsg::Stop(StopJob {
-            command_id: s.command_id,
-            job_id: s.job_id,
-            attempt_id: s.attempt_id,
-            reason: s.reason,
-            checkpoint_first: s.checkpoint_first,
-        }),
-        P::TriggerCheckpoint(t) => ServerMsg::Checkpoint(TriggerCheckpoint {
-            command_id: t.command_id,
-            job_id: t.job_id,
-            attempt_id: t.attempt_id,
-        }),
-        P::Ack(a) => ServerMsg::Ack(a.message_id),
+/// Convertit un message Serveur -> Agent.
+pub fn from_pb(
+    message: pb::ServerCommand,
+) -> Option<ServerMsg> {
+    use pb::server_command::Payload as P;
+
+    let command_id = message.command_id;
+
+    Some(match message.payload? {
+        // -------------------------------------------------
+        // REGISTERED
+        // -------------------------------------------------
+        P::Registered(registered) => {
+            ServerMsg::Registered {
+                heartbeat_interval_ms:
+                i64::from(
+                    registered.heartbeat_interval_seconds
+                ) * 1000,
+
+                lease_ms:
+                i64::from(
+                    registered.lease_ttl_seconds
+                ) * 1000,
+            }
+        }
+
+        // -------------------------------------------------
+        // LAUNCH
+        // -------------------------------------------------
+        P::Launch(launch) => {
+            let params = launch.params;
+
+            let total_epochs = params
+                .as_ref()
+                .map(|p| p.epochs)
+                .unwrap_or(0);
+
+            let gpu_indices = launch
+                .gpu_indices
+                .into_iter()
+                .filter_map(|index| {
+                    u32::try_from(index).ok()
+                })
+                .collect();
+
+            ServerMsg::Launch(LaunchJob {
+                command_id,
+
+                job_id: launch.job_id,
+                attempt_id: launch.attempt_id,
+
+                // Champs absents du contrat v1.
+                fencing_token: 0,
+                lease_ms: 0,
+                entrypoint: String::new(),
+                arguments: Vec::new(),
+                env: Default::default(),
+
+                gpu_indices,
+                total_epochs,
+
+                // Informations non transmises par LaunchJob v1.
+                sources: Vec::new(),
+                resume: None,
+                sink: None,
+                max_runtime_secs: 0,
+            })
+        }
+
+        // -------------------------------------------------
+        // STOP
+        // -------------------------------------------------
+        P::Stop(stop) => {
+            let reason = match stop.reason() {
+                pb::StopReason::Cancelled => {
+                    "cancelled"
+                }
+
+                pb::StopReason::StaleAttempt => {
+                    "stale_attempt"
+                }
+
+                pb::StopReason::Reassigned => {
+                    "reassigned"
+                }
+
+                pb::StopReason::Unspecified => {
+                    "unspecified"
+                }
+            };
+
+            ServerMsg::Stop(StopJob {
+                command_id,
+                job_id: stop.job_id,
+                attempt_id: stop.attempt_id,
+                reason: reason.to_string(),
+                checkpoint_first: stop.checkpoint_first,
+            })
+        }
+
+        // -------------------------------------------------
+        // CHECKPOINT
+        // -------------------------------------------------
+        P::Checkpoint(checkpoint) => {
+            ServerMsg::Checkpoint(TriggerCheckpoint {
+                command_id,
+                job_id: checkpoint.job_id,
+                attempt_id: checkpoint.attempt_id,
+            })
+        }
     })
 }

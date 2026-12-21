@@ -1,7 +1,10 @@
+
 //! Lancement d'un job : idempotence, validation, admission (slots/GPU), puis supervision.
+
 use crate::application::context::{AppContext, JobCtl, JobHandle};
 use crate::application::use_cases::run_job;
 use crate::domain::*;
+
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::error;
@@ -10,21 +13,33 @@ pub async fn execute(ctx: &Arc<AppContext>, l: LaunchJob) {
     // Idempotence : commande déjà traitée => même ACK, sans relancer.
     if let Ok(Some(prev)) = ctx.store.command_result(&l.command_id) {
         let (ok, reason) = prev.split_once(':').unwrap_or(("false", "unknown"));
+
         ctx.durable(AgentMsg::CommandAck {
             command_id: l.command_id.clone(),
             accepted: ok == "true",
             reason: reason.to_string(),
         });
+
         return;
     }
+
+    // Validation avant admission.
     if let Some(reason) = validate(ctx, &l) {
         ctx.ack(&l.command_id, "launch", false, reason);
         return;
     }
+
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
+
     match admit(ctx, &l, ctl_tx) {
-        Err(reason) => ctx.ack(&l.command_id, "launch", false, &reason),
-        Ok(false) => ctx.ack(&l.command_id, "launch", true, "already_running"),
+        Err(reason) => {
+            ctx.ack(&l.command_id, "launch", false, &reason);
+        }
+
+        Ok(false) => {
+            ctx.ack(&l.command_id, "launch", true, "already_running");
+        }
+
         Ok(true) => {
             ctx.ack(&l.command_id, "launch", true, "");
             spawn_supervised(ctx, l, ctl_rx);
@@ -35,10 +50,12 @@ pub async fn execute(ctx: &Arc<AppContext>, l: LaunchJob) {
 fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
     if safe_component(&l.job_id).is_err() {
         Some("bad_job_id")
+    } else if l.sources.is_empty() {
+        // Vérifier les sources avant l'entrypoint.
+        // Le protocole v1 ne transporte pas encore les sources.
+        Some("no_sources")
     } else if safe_rel(&l.entrypoint).is_err() {
         Some("bad_entrypoint")
-    } else if l.sources.is_empty() {
-        Some("no_sources")
     } else if ctx.monitor.free_disk_bytes(&ctx.cfg.data_dir)
         < ctx.cfg.min_free_gb.saturating_mul(1_000_000_000)
     {
@@ -48,9 +65,15 @@ fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
     }
 }
 
-/// Ok(true) = nouvelle tentative admise ; Ok(false) = déjà en cours (même tentative).
-pub fn admit(ctx: &AppContext, l: &LaunchJob, ctl: mpsc::Sender<JobCtl>) -> Result<bool, String> {
+/// Ok(true) = nouvelle tentative admise.
+/// Ok(false) = même tentative déjà en cours.
+pub fn admit(
+    ctx: &AppContext,
+    l: &LaunchJob,
+    ctl: mpsc::Sender<JobCtl>,
+) -> Result<bool, String> {
     let mut jobs = ctx.jobs.lock().unwrap();
+
     if let Some(h) = jobs.get(&l.job_id) {
         return if h.attempt_id == l.attempt_id {
             Ok(false)
@@ -58,24 +81,29 @@ pub fn admit(ctx: &AppContext, l: &LaunchJob, ctl: mpsc::Sender<JobCtl>) -> Resu
             Err("other_attempt_running".into())
         };
     }
+
     if jobs.len() >= ctx.cfg.max_jobs {
         return Err("busy".into());
     }
+
     if jobs
         .values()
         .any(|h| h.gpus.iter().any(|g| l.gpu_indices.contains(g)))
     {
         return Err("gpu_busy".into());
     }
+
     if ctx.info.gpus.is_empty() && !l.gpu_indices.is_empty() {
         return Err("no_gpu".into());
     }
+
     if l.gpu_indices
         .iter()
         .any(|g| !ctx.info.gpus.iter().any(|x| x.index == *g))
     {
         return Err("gpu_invalid".into());
     }
+
     jobs.insert(
         l.job_id.clone(),
         JobHandle {
@@ -86,24 +114,38 @@ pub fn admit(ctx: &AppContext, l: &LaunchJob, ctl: mpsc::Sender<JobCtl>) -> Resu
             ctl,
         },
     );
+
     Ok(true)
 }
 
-/// Le superviseur tourne dans sa propre tâche ; s'il panique, l'emplacement est libéré
-/// et la fin est quand même annoncée (sinon le job reste « en cours » pour toujours).
-fn spawn_supervised(ctx: &Arc<AppContext>, l: LaunchJob, ctl_rx: mpsc::Receiver<JobCtl>) {
+/// Le superviseur tourne dans sa propre tâche.
+/// S'il panique, l'emplacement est libéré et la fin est annoncée.
+fn spawn_supervised(
+    ctx: &Arc<AppContext>,
+    l: LaunchJob,
+    ctl_rx: mpsc::Receiver<JobCtl>,
+) {
     let me = ctx.clone();
+
     tokio::spawn(async move {
         let jref = JobRef {
             job_id: l.job_id.clone(),
             attempt_id: l.attempt_id,
             fencing_token: l.fencing_token,
         };
+
         let worker = tokio::spawn(run_job::run_job(me.clone(), l, ctl_rx));
+
         if let Err(e) = worker.await {
-            error!("superviseur du job {} interrompu: {e}", jref.job_id);
+            error!(
+                "superviseur du job {} interrompu: {e}",
+                jref.job_id
+            );
+
             let _ = me.store.job_remove(&jref.job_id);
+
             me.release_job(&jref.job_id, jref.attempt_id);
+
             me.durable(AgentMsg::Finished {
                 job: jref,
                 status: "failed".into(),
