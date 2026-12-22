@@ -15,6 +15,12 @@ pub struct Config {
         hide_env_values = true
     )]
     pub agents_token: String,
+    /// API HTTP du serveur ; vide : même hôte que le gRPC, port 8080.
+    #[arg(long, env = "AGENT_STORAGE_URL", default_value = "")]
+    pub storage_url: String,
+    /// Scripts des types prédéfinis (`mnist_train.py` pour MNIST_TRAIN).
+    #[arg(long, env = "AGENT_SCRIPTS_DIR", default_value = "./scripts")]
+    pub scripts_dir: PathBuf,
     #[arg(long, env = "AGENT_DATA_DIR", default_value = "./agent-data")]
     pub data_dir: PathBuf,
     #[arg(long, env = "AGENT_P2P_BIND", default_value = "0.0.0.0:7000")]
@@ -36,6 +42,18 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn storage_base(&self) -> String {
+        let explicit = self.storage_url.trim().trim_end_matches('/');
+        if !explicit.is_empty() {
+            return explicit.to_string();
+        }
+        let url = self.server_url.trim_end_matches('/');
+        // "http://hote:9090" -> "http://hote:8080"
+        match url.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => format!("{host}:8080"),
+            _ => format!("{url}:8080"),
+        }
+    }
     pub fn cache_dir(&self) -> PathBuf {
         self.data_dir.join("cache")
     }

@@ -12,7 +12,7 @@ fn running(job: JobRef) -> pb::RunningJob {
 }
 
 /// Convertit un message Agent -> Serveur.
-pub fn to_pb(env: Envelope) -> pb::AgentMessage {
+pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
     use pb::agent_message::Payload as P;
 
     let payload = match env.msg {
@@ -35,7 +35,7 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
                     index: gpu.index as i32,
                     name: gpu.name,
                     memory_total_mb: (gpu.memory_total_bytes / MB) as i64,
-                    driver_version: String::new(),
+                    driver_version: gpu.driver_version,
                     cuda_version: String::new(),
                 })
                 .collect();
@@ -44,13 +44,15 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
 
             P::Register(pb::Register {
                 agent_id,
-                name: info.hostname,
+                name: if info.hostname.is_empty() {
+                    "agent".to_string()
+                } else {
+                    info.hostname
+                },
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
 
                 os: if cfg!(windows) {
                     "windows".to_string()
-                } else if cfg!(target_os = "macos") {
-                    "macos".to_string()
                 } else {
                     "linux".to_string()
                 },
@@ -80,7 +82,22 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
             let running = active_jobs.into_iter().map(running).collect();
 
             P::Heartbeat(pb::Heartbeat {
-                gpus: Vec::new(),
+                gpus: info
+                    .gpus
+                    .iter()
+                    .enumerate()
+                    .map(|(i, gpu)| {
+                        let used = telemetry.gpu_mem_used.get(i).copied().unwrap_or(0);
+                        pb::GpuSample {
+                            index: gpu.index as i32,
+                            memory_free_mb: (gpu.memory_total_bytes.saturating_sub(used) / MB)
+                                as i64,
+                            utilization_percent: telemetry.gpu_usage.get(i).copied().unwrap_or(0.0)
+                                as i32,
+                            temperature_c: telemetry.gpu_temp.get(i).copied().unwrap_or(0),
+                        }
+                    })
+                    .collect(),
 
                 cpu_percent: telemetry.cpu_usage as f64,
 
@@ -94,14 +111,18 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
         // PROGRESS
         // -------------------------------------------------
         AgentMsg::Progress {
-            job, epoch, loss, ..
+            job,
+            epoch,
+            total_epochs,
+            loss,
+            percent,
         } => P::Progress(pb::Progress {
             job_id: job.job_id,
             attempt_id: job.attempt_id,
             epoch,
-            total_epochs: 0,
-            loss: loss.unwrap_or(0.0),
-            percent: 0.0,
+            total_epochs,
+            loss,
+            percent,
         }),
 
         // -------------------------------------------------
@@ -110,15 +131,14 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
         AgentMsg::CheckpointSaved {
             job,
             epoch,
-            artifact_id,
+            storage_key,
             sha256,
             size_bytes,
-            ..
         } => P::CheckpointSaved(pb::CheckpointSaved {
             job_id: job.job_id,
             attempt_id: job.attempt_id,
             epoch,
-            storage_key: artifact_id,
+            storage_key,
             sha256,
             size_bytes: size_bytes as i64,
         }),
@@ -130,19 +150,15 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
             job,
             status,
             message,
-            ..
+            accuracy,
+            last_checkpoint_epoch,
         } => {
             let outcome = match status.as_str() {
                 "completed" | "succeeded" => pb::Outcome::Succeeded,
-
                 "failed" => pb::Outcome::Failed,
-
                 "stopped" => pb::Outcome::Stopped,
-
-                // Fenced et Interrupted ne sont pas
-                // des variantes de Outcome dans le protocole.
-                "fenced" | "interrupted" => pb::Outcome::Unspecified,
-
+                "fenced" => pb::Outcome::Fenced,
+                "interrupted" => pb::Outcome::Interrupted,
                 _ => pb::Outcome::Unspecified,
             };
 
@@ -156,9 +172,13 @@ pub fn to_pb(env: Envelope) -> pb::AgentMessage {
                 job_id: job.job_id,
                 attempt_id: job.attempt_id,
                 outcome: outcome as i32,
-                accuracy: 0.0,
+                accuracy,
                 error,
-                last_checkpoint_epoch: 0,
+                last_checkpoint_epoch,
+                // Le serveur n'a pas encore de route de dépôt des résultats.
+                result_key: String::new(),
+                result_sha256: String::new(),
+                result_size_bytes: 0,
             })
         }
 
@@ -202,9 +222,7 @@ pub fn from_pb(message: pb::ServerCommand) -> Option<ServerMsg> {
         // LAUNCH
         // -------------------------------------------------
         P::Launch(launch) => {
-            let params = launch.params;
-
-            let total_epochs = params.as_ref().map(|p| p.epochs).unwrap_or(0);
+            let params = launch.params.unwrap_or_default();
 
             let gpu_indices = launch
                 .gpu_indices
@@ -212,27 +230,50 @@ pub fn from_pb(message: pb::ServerCommand) -> Option<ServerMsg> {
                 .filter_map(|index| u32::try_from(index).ok())
                 .collect();
 
+            let resume = (launch.resume_from_epoch > 0).then(|| Resume {
+                epoch: launch.resume_from_epoch,
+                key: launch.resume_checkpoint_key,
+                sha256: launch.resume_checkpoint_sha256,
+            });
+
+            let files = launch
+                .files
+                .into_iter()
+                .filter_map(|file| {
+                    let role = match file.kind() {
+                        pb::FileKind::Code => FileRole::Code,
+                        pb::FileKind::Dataset => FileRole::Dataset,
+                        pb::FileKind::Unspecified => return None,
+                    };
+                    Some(JobFile {
+                        key: file.key,
+                        sha256: file.sha256,
+                        size_bytes: u64::try_from(file.size_bytes).unwrap_or(0),
+                        role,
+                        name: file.name,
+                    })
+                })
+                .collect();
+
             ServerMsg::Launch(LaunchJob {
                 command_id,
-
                 job_id: launch.job_id,
                 attempt_id: launch.attempt_id,
-
-                // Champs absents du contrat v1.
+                // Le fencing se fait par attempt_id.
                 fencing_token: 0,
                 lease_ms: 0,
-                entrypoint: String::new(),
+                job_type: launch.job_type,
+                total_epochs: params.epochs,
+                learning_rate: params.learning_rate,
+                batch_size: params.batch_size,
+                entrypoint: launch.entrypoint,
+                config_json: launch.config_json,
+                files,
                 arguments: Vec::new(),
                 env: Default::default(),
-
                 gpu_indices,
-                total_epochs,
-
-                // Informations non transmises par LaunchJob v1.
-                sources: Vec::new(),
-                resume: None,
-                sink: None,
-                max_runtime_secs: 0,
+                resume,
+                max_runtime_secs: launch.max_runtime_seconds,
             })
         }
 
@@ -258,6 +299,9 @@ pub fn from_pb(message: pb::ServerCommand) -> Option<ServerMsg> {
                 checkpoint_first: stop.checkpoint_first,
             })
         }
+
+        // Accusé de réception : ce n'est pas un ordre.
+        P::Ack(ack) => ServerMsg::Ack(ack.message_id),
 
         // -------------------------------------------------
         // CHECKPOINT

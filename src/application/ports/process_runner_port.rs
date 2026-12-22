@@ -22,15 +22,15 @@ pub struct ProcessSpec {
 pub enum ProcessEvent {
     Progress {
         epoch: i32,
-        step: i64,
+        total: Option<i32>,
         loss: Option<f64>,
     },
     Checkpoint {
         epoch: i32,
-        step: i64,
         path: String,
     },
     Done {
+        accuracy: Option<f64>,
         result: Option<String>,
     },
     Exited {

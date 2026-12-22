@@ -4,7 +4,6 @@ use crate::domain::*;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 pub fn ensure_dir(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(path)?;
@@ -47,6 +46,35 @@ impl FsWorkspace {
     }
 }
 
+/// Extraction sûre : aucune entrée ne peut sortir de `dest`, les liens symboliques sont refusés.
+fn unzip(archive: &Path, dest: &Path, read_only: bool) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?).context("zip illisible")?;
+    std::fs::create_dir_all(dest)?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
+            bail!("chemin interdit dans le zip : {}", entry.name());
+        };
+        if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            bail!("lien symbolique interdit dans le zip : {}", entry.name());
+        }
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(&out)?;
+        std::io::copy(&mut entry, &mut file)?;
+        if read_only {
+            set_readonly(&out);
+        }
+    }
+    Ok(())
+}
+
 /// Copie indépendante (jamais de lien) et modifiable par le job.
 async fn copy_writable(src: &Path, dst: &Path) -> Result<()> {
     let _ = tokio::fs::remove_file(dst).await;
@@ -63,48 +91,19 @@ impl WorkspacePort for FsWorkspace {
         Ok(dir)
     }
 
-    async fn place_artifact(
-        &self,
-        cached: &Path,
-        src: &ArtifactSource,
-        job_dir: &Path,
-    ) -> Result<()> {
-        let name = safe_file_name(&src.file_name)?;
-        let is_dataset = src.kind == "dataset";
-        let dest_dir = if is_dataset {
-            job_dir.join("data")
-        } else {
-            job_dir.to_path_buf()
+    async fn install_script(&self, script: &Path, job_dir: &Path) -> Result<PathBuf> {
+        let name = script.file_name().context("nom de script")?;
+        copy_writable(script, &job_dir.join(name)).await?;
+        Ok(PathBuf::from(name))
+    }
+
+    async fn unpack(&self, zip: &Path, file: &JobFile, job_dir: &Path) -> Result<()> {
+        let (dest, read_only) = match file.role {
+            FileRole::Code => (job_dir.join("code"), false),
+            FileRole::Dataset => (job_dir.join("data").join(safe_component(&file.name)?), true),
         };
-        tokio::fs::create_dir_all(&dest_dir).await?;
-        let lower = name.to_lowercase();
-        if is_dataset
-            && (lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz"))
-        {
-            let st = Command::new("tar")
-                .arg("-xf")
-                .arg(cached)
-                .arg("-C")
-                .arg(&dest_dir)
-                .arg("--no-same-owner")
-                .status()
-                .await
-                .context("tar")?;
-            if !st.success() {
-                bail!("extraction de l'archive échouée");
-            }
-        } else if is_dataset {
-            // Gros fichiers : hard link vers le cache (déjà en lecture seule), copie si impossible.
-            let dst = dest_dir.join(&name);
-            let _ = tokio::fs::remove_file(&dst).await;
-            if tokio::fs::hard_link(cached, &dst).await.is_err() {
-                copy_writable(cached, &dst).await?;
-            }
-        } else {
-            // Scripts & co : copie indépendante, le job peut les modifier sans toucher au cache.
-            copy_writable(cached, &dest_dir.join(&name)).await?;
-        }
-        Ok(())
+        let zip = zip.to_path_buf();
+        tokio::task::spawn_blocking(move || unzip(&zip, &dest, read_only)).await?
     }
 
     async fn install_resume(&self, cached: &Path, job_dir: &Path) -> Result<()> {
@@ -114,15 +113,23 @@ impl WorkspacePort for FsWorkspace {
     }
 
     async fn write_job_config(&self, job_dir: &Path, l: &LaunchJob) -> Result<()> {
-        let cfg = serde_json::json!({
-            "job_id": l.job_id,
-            "attempt_id": l.attempt_id,
-            "total_epochs": l.total_epochs,
-            "gpu_indices": l.gpu_indices,
-            "dataset_dir": "data",
-            "resume": l.resume.is_some(),
-        });
-        tokio::fs::write(job_dir.join("job.json"), serde_json::to_vec_pretty(&cfg)?).await?;
+        // Job utilisateur : sa config est écrite telle quelle.
+        let bytes = if l.is_user_job() {
+            l.config_json.clone().into_bytes()
+        } else {
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "job_id": l.job_id,
+                "attempt_id": l.attempt_id,
+                "total_epochs": l.total_epochs,
+                "epochs": l.total_epochs,
+                "learning_rate": l.learning_rate,
+                "batch_size": l.batch_size,
+                "gpu_indices": l.gpu_indices,
+                "dataset_dir": "data",
+                "resume": l.resume.is_some(),
+            }))?
+        };
+        tokio::fs::write(job_dir.join("job.json"), bytes).await?;
         Ok(())
     }
 

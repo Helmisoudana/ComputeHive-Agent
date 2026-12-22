@@ -38,11 +38,19 @@ pub async fn open_session(
 
     let (tx, rx) = mpsc::channel::<Envelope>(512);
 
+    let first = register.msg.clone();
+
     tx.send(register)
         .await
         .map_err(|_| anyhow::anyhow!("Impossible d'envoyer Register"))?;
 
-    let outbound = ReceiverStream::new(rx).map(to_pb);
+    // Les heartbeats ont besoin de la mémoire totale des GPU annoncée dans Register.
+    let info = match &first {
+        AgentMsg::Register { info, .. } => info.clone(),
+        _ => anyhow::bail!("le premier message doit être Register"),
+    };
+
+    let outbound = ReceiverStream::new(rx).map(move |env| to_pb(env, &info));
 
     let response = client.communicate(outbound).await?;
 

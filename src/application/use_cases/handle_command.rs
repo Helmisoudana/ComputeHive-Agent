@@ -24,9 +24,11 @@ pub async fn execute(ctx: &Arc<AppContext>, message: ServerMsg) {
             save_checkpoint::request(ctx, checkpoint);
         }
 
-        // Aucun ACK serveur dans le contrat v1.
-        ServerMsg::Ack(_) => {
-            tracing::warn!("Ancien message ACK serveur ignoré");
+        // Le serveur a réglé ce message : il sort de l'outbox.
+        ServerMsg::Ack(message_id) => {
+            if let Err(e) = ctx.store.outbox_ack(&message_id) {
+                tracing::error!("outbox_ack: {e:#}");
+            }
         }
     }
 }

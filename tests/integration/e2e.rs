@@ -1,7 +1,4 @@
-//! Tests d'intégration du contrat Worker v1.
-//! Le contrat v1 ne transporte pas encore de sources/entrypoint : un Launch est refusé
-//! explicitement par le domaine avec `no_sources`. Les tests d'exécution Python/P2P
-//! historiques ne sont donc pas applicables à ce contrat.
+//! Tests d'intégration face à un faux serveur gRPC.
 #[path = "../fakes/mod.rs"]
 mod fakes;
 
@@ -57,26 +54,18 @@ async fn agent_registers_first_and_sends_heartbeats() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v1_launch_without_artifact_source_is_rejected_explicitly() {
+async fn unknown_job_type_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let (addr, received) = mock_server::start(Box::new(|message| match &message.payload {
         Some(AP::Register(_)) => vec![
             mock_server::registered(1, 30),
             pb::ServerCommand {
-                command_id: "launch-no-source".into(),
+                command_id: "launch-unknown".into(),
                 payload: Some(pb::server_command::Payload::Launch(pb::LaunchJob {
-                    job_id: "job-v1".into(),
+                    job_id: "job-1".into(),
                     attempt_id: 1,
-                    job_type: "MNIST_TRAIN".into(),
-                    params: Some(pb::JobParams {
-                        epochs: 1,
-                        learning_rate: 0.001,
-                        batch_size: 8,
-                    }),
-                    gpu_indices: vec![],
-                    resume_from_epoch: 0,
-                    resume_checkpoint_key: String::new(),
-                    resume_checkpoint_sha256: String::new(),
+                    job_type: "UNKNOWN".into(),
+                    ..Default::default()
                 })),
             },
         ],
@@ -94,7 +83,7 @@ async fn v1_launch_without_artifact_source_is_rejected_explicitly() {
             .unwrap()
             .iter()
             .find_map(|message| match &message.payload {
-                Some(AP::CommandAck(ack)) if ack.command_id == "launch-no-source" => {
+                Some(AP::CommandAck(ack)) if ack.command_id == "launch-unknown" => {
                     Some(ack.clone())
                 }
                 _ => None,
@@ -111,5 +100,5 @@ async fn v1_launch_without_artifact_source_is_rejected_explicitly() {
 
     agent.abort();
     assert!(!ack.accepted);
-    assert_eq!(ack.reason, "no_sources");
+    assert_eq!(ack.reason, "unknown_job_type");
 }

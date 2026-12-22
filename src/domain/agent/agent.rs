@@ -1,4 +1,3 @@
-use crate::domain::artifact::ResultArtifact;
 use crate::domain::job::{JobRef, LaunchJob, StopJob, TriggerCheckpoint};
 use crate::domain::machine::{MachineInfo, Telemetry};
 use serde::{Deserialize, Serialize};
@@ -19,23 +18,23 @@ pub enum AgentMsg {
     Progress {
         job: JobRef,
         epoch: i32,
-        step: i64,
-        loss: Option<f64>,
+        total_epochs: i32,
+        loss: f64,
+        percent: f64,
     },
     CheckpointSaved {
         job: JobRef,
         epoch: i32,
-        step: i64,
-        artifact_id: String,
+        storage_key: String,
         sha256: String,
         size_bytes: u64,
-        holder_agent_id: String,
     },
     Finished {
         job: JobRef,
         status: String,
         message: String,
-        result: Option<ResultArtifact>,
+        accuracy: f64,
+        last_checkpoint_epoch: i32,
     },
     CommandAck {
         command_id: String,

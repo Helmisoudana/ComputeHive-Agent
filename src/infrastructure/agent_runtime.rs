@@ -15,6 +15,7 @@ use crate::infrastructure::p2p::transfer::P2p;
 use crate::infrastructure::process::python_runner::PythonRunner;
 use crate::infrastructure::storage::artifact_cache::FsArtifacts;
 use crate::infrastructure::storage::filesystem::FsWorkspace;
+use crate::infrastructure::storage::http_storage::HttpStorage;
 use crate::infrastructure::storage::sqlite_repository::SqliteStore;
 use crate::infrastructure::tray;
 
@@ -107,7 +108,12 @@ pub async fn run(cfg: Config) -> Result<()> {
 
         monitor,
 
-        transfer: p2p.clone(),
+        storage: Arc::new(HttpStorage::new(
+            cfg.storage_base(),
+            cfg.agents_token.clone(),
+            cfg.clone(),
+            store.clone(),
+        )?),
 
         runner: Arc::new(PythonRunner::new(cfg.python.clone())),
 

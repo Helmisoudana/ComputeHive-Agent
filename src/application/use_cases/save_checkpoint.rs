@@ -1,14 +1,17 @@
 //! Checkpoints : demande à la volée, et réplication vers le sink avant annonce au serveur.
 use crate::application::context::{AppContext, JobCtl};
 use crate::application::ports::JobRecord;
-use crate::application::use_cases::transfer_artifact;
 use crate::domain::*;
 use anyhow::Result;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, Mutex,
+    },
 };
+use tracing::warn;
 
 /// `TriggerCheckpoint` du serveur.
 pub fn request(ctx: &AppContext, t: TriggerCheckpoint) {
@@ -25,49 +28,52 @@ pub fn request(ctx: &AppContext, t: TriggerCheckpoint) {
     }
 }
 
-/// Réplique le checkpoint ; `CheckpointSaved` n'est annoncé qu'une fois le sink confirmé
-/// (hash vérifié côté sink). Conserve seulement les 2 derniers fichiers en local.
+/// Dépose le checkpoint sur le serveur, puis l'annonce (`CheckpointSaved`). Le serveur n'en accepte
+/// qu'un par epoch, strictement croissant. Conserve les 2 derniers fichiers en local.
 #[allow(clippy::too_many_arguments)]
 pub async fn replicate(
     ctx: &Arc<AppContext>,
-    sink: &Option<Sink>,
     jref: &JobRef,
     job_dir: &Path,
     epoch: i32,
-    step: i64,
     rel: &str,
     local: &Arc<Mutex<VecDeque<PathBuf>>>,
+    last_epoch: &Arc<AtomicI32>,
     mut rec: JobRecord,
 ) -> Result<()> {
-    let artifact_id = format!("{}-{}-{}", jref.job_id, jref.attempt_id, step);
-    let (sha, size, holder) = transfer_artifact::upload(
-        ctx,
-        sink,
-        jref,
-        job_dir,
-        rel,
-        "checkpoint",
-        artifact_id.clone(),
-    )
-    .await?;
+    if epoch < 1 || epoch <= last_epoch.load(Ordering::SeqCst) {
+        warn!(
+            "checkpoint epoch={epoch} ignoré : le serveur attend une epoch nouvelle, à partir de 1"
+        );
+        return Ok(());
+    }
+    let full = ctx.workspace.resolve(job_dir, rel)?;
+    let size = tokio::fs::metadata(&full).await?.len();
+    let sha = ctx.artifacts.hash_file(&full).await?;
+    let key = format!(
+        "{}/attempts/{}/epochs/{epoch}",
+        jref.job_id, jref.attempt_id
+    );
+    ctx.storage
+        .upload_checkpoint(&key, &full, &sha, size)
+        .await?;
     ctx.durable(AgentMsg::CheckpointSaved {
         job: jref.clone(),
         epoch,
-        step,
-        artifact_id,
+        storage_key: key,
         sha256: sha.clone(),
         size_bytes: size,
-        holder_agent_id: holder,
     });
+    last_epoch.store(epoch, Ordering::SeqCst);
     rec.epoch = epoch;
-    rec.step = step;
     rec.checkpoint_sha = Some(sha);
     let _ = ctx.store.job_save(&rec);
 
-    let full = ctx.workspace.resolve(job_dir, rel)?;
     let to_delete = {
         let mut q = local.lock().unwrap();
-        q.push_back(full);
+        if !q.contains(&full) {
+            q.push_back(full);
+        }
         if q.len() > 2 {
             q.pop_front()
         } else {

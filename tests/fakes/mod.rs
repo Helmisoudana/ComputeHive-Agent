@@ -8,10 +8,10 @@ use rust_agent::config::Config;
 use rust_agent::infrastructure::checkpoint::checkpoint_manager::FsCheckpoints;
 use rust_agent::infrastructure::grpc::grpc_client::GrpcServer;
 use rust_agent::infrastructure::monitoring::cpu_monitor::SysMonitor;
-use rust_agent::infrastructure::p2p::transfer::P2p;
 use rust_agent::infrastructure::process::python_runner::PythonRunner;
 use rust_agent::infrastructure::storage::artifact_cache::FsArtifacts;
 use rust_agent::infrastructure::storage::filesystem::FsWorkspace;
+use rust_agent::infrastructure::storage::http_storage::HttpStorage;
 use rust_agent::infrastructure::storage::sqlite_repository::SqliteStore;
 use std::{path::Path, sync::Arc};
 
@@ -27,6 +27,8 @@ pub fn test_config(dir: &Path, server_url: &str) -> Config {
     Config {
         server_url: server_url.to_string(),
         agents_token: "test-token".into(),
+        storage_url: String::new(),
+        scripts_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts"),
         data_dir: dir.join("agent-data"),
         p2p_bind: format!("127.0.0.1:{}", free_port()),
         p2p_advertise_host: "127.0.0.1".into(),
@@ -50,7 +52,6 @@ pub async fn build_ctx(cfg: &Config) -> Arc<AppContext> {
     let store = open_store(cfg);
     let monitor = Arc::new(SysMonitor::new());
     let info = monitor.info().await;
-    let p2p = Arc::new(P2p::new(cfg.clone(), store.clone()));
     AppContext::new(
         cfg.clone(),
         "test-agent".into(),
@@ -58,7 +59,15 @@ pub async fn build_ctx(cfg: &Config) -> Arc<AppContext> {
         Ports {
             store: store.clone(),
             monitor,
-            transfer: p2p,
+            storage: Arc::new(
+                HttpStorage::new(
+                    cfg.storage_base(),
+                    cfg.agents_token.clone(),
+                    cfg.clone(),
+                    store.clone(),
+                )
+                .unwrap(),
+            ),
             runner: Arc::new(PythonRunner::new(cfg.python.clone())),
             workspace: Arc::new(FsWorkspace::new(cfg.work_dir())),
             checkpoints: Arc::new(FsCheckpoints::new(store.clone())),

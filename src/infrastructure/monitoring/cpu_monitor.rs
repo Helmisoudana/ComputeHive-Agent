@@ -23,12 +23,14 @@ struct GpuRow {
     mem_total: u64,
     mem_used: u64,
     util: f32,
+    temp: i32,
+    driver: String,
 }
 
 async fn nvidia_smi() -> Vec<GpuRow> {
     let fut = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
+            "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,driver_version",
             "--format=csv,noheader,nounits",
         ])
         .output();
@@ -43,7 +45,7 @@ async fn nvidia_smi() -> Vec<GpuRow> {
         .lines()
         .filter_map(|l| {
             let p: Vec<&str> = l.split(',').map(|x| x.trim()).collect();
-            if p.len() < 5 {
+            if p.len() < 7 {
                 return None;
             }
             Some(GpuRow {
@@ -51,7 +53,9 @@ async fn nvidia_smi() -> Vec<GpuRow> {
                 name: p[1].to_string(),
                 mem_total: p[2].parse::<u64>().ok()? * 1024 * 1024,
                 mem_used: p[3].parse::<u64>().ok()? * 1024 * 1024,
-                util: p[4].parse().ok()?,
+                util: p[4].parse().unwrap_or(0.0),
+                temp: p[5].parse().unwrap_or(0),
+                driver: p[6].to_string(),
             })
         })
         .collect()
@@ -85,6 +89,7 @@ impl MonitorPort for SysMonitor {
                 index: g.index,
                 name: g.name,
                 memory_total_bytes: g.mem_total,
+                driver_version: g.driver,
             })
             .collect();
         MachineInfo {
@@ -111,6 +116,7 @@ impl MonitorPort for SysMonitor {
             ram_available: avail,
             gpu_usage: gpus.iter().map(|g| g.util).collect(),
             gpu_mem_used: gpus.iter().map(|g| g.mem_used).collect(),
+            gpu_temp: gpus.iter().map(|g| g.temp).collect(),
         }
     }
 

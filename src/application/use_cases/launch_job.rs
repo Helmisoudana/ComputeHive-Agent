@@ -49,12 +49,12 @@ pub async fn execute(ctx: &Arc<AppContext>, l: LaunchJob) {
 fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
     if safe_component(&l.job_id).is_err() {
         Some("bad_job_id")
-    } else if l.sources.is_empty() {
-        // Vérifier les sources avant l'entrypoint.
-        // Le protocole v1 ne transporte pas encore les sources.
-        Some("no_sources")
-    } else if safe_rel(&l.entrypoint).is_err() {
+    } else if l.is_user_job() && safe_rel(&l.entrypoint).is_err() {
         Some("bad_entrypoint")
+    } else if l.is_user_job() && !l.files.iter().any(|f| f.role == FileRole::Code) {
+        Some("no_code")
+    } else if !l.is_user_job() && builtin_script(&ctx.cfg.scripts_dir, &l.job_type).is_none() {
+        Some("unknown_job_type")
     } else if ctx.monitor.free_disk_bytes(&ctx.cfg.data_dir)
         < ctx.cfg.min_free_gb.saturating_mul(1_000_000_000)
     {
@@ -62,6 +62,13 @@ fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Script local d'un type prédéfini : `MNIST_TRAIN` -> `<scripts>/mnist_train.py`.
+pub fn builtin_script(scripts_dir: &std::path::Path, job_type: &str) -> Option<std::path::PathBuf> {
+    let name = safe_component(&job_type.to_ascii_lowercase()).ok()?;
+    let path = scripts_dir.join(format!("{name}.py"));
+    path.is_file().then_some(path)
 }
 
 /// Ok(true) = nouvelle tentative admise.
@@ -138,7 +145,8 @@ fn spawn_supervised(ctx: &Arc<AppContext>, l: LaunchJob, ctl_rx: mpsc::Receiver<
                 job: jref,
                 status: "failed".into(),
                 message: format!("superviseur interrompu: {e}"),
-                result: None,
+                accuracy: 0.0,
+                last_checkpoint_epoch: 0,
             });
         }
     });

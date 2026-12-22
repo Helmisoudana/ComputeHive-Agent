@@ -16,4 +16,6 @@ pub struct Telemetry {
     pub ram_available: u64,
     pub gpu_usage: Vec<f32>,
     pub gpu_mem_used: Vec<u64>,
+    #[serde(default)]
+    pub gpu_temp: Vec<i32>,
 }

@@ -13,6 +13,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sysinfo = "0.32"
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+tokio-util = { version = "0.7", features = ["io"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
@@ -51,3 +54,7 @@ name = "e2e"
 path = "tests/integration/e2e.rs"
 
 
+
+[[test]]
+name = "flow"
+path = "tests/integration/flow.rs"

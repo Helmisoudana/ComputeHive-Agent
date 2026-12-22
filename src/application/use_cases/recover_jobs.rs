@@ -30,7 +30,8 @@ pub async fn execute(ctx: &Arc<AppContext>) {
             },
             status: "interrupted".into(),
             message: "agent redémarré".into(),
-            result: None,
+            accuracy: 0.0,
+            last_checkpoint_epoch: r.epoch,
         });
         ctx.workspace.remove_job_dir(&r.job_id, r.attempt_id).await;
         let _ = ctx.store.job_remove(&r.job_id);

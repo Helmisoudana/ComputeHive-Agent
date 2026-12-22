@@ -39,7 +39,7 @@ pub struct JobHandle {
 pub struct Ports {
     pub store: Arc<dyn PersistencePort>,
     pub monitor: Arc<dyn MonitorPort>,
-    pub transfer: Arc<dyn TransferPort>,
+    pub storage: Arc<dyn StoragePort>,
     pub runner: Arc<dyn ProcessRunnerPort>,
     pub workspace: Arc<dyn WorkspacePort>,
     pub checkpoints: Arc<dyn CheckpointPort>,
@@ -54,7 +54,7 @@ pub struct AppContext {
 
     pub store: Arc<dyn PersistencePort>,
     pub monitor: Arc<dyn MonitorPort>,
-    pub transfer: Arc<dyn TransferPort>,
+    pub storage: Arc<dyn StoragePort>,
     pub runner: Arc<dyn ProcessRunnerPort>,
     pub workspace: Arc<dyn WorkspacePort>,
     pub checkpoints: Arc<dyn CheckpointPort>,
@@ -82,7 +82,7 @@ impl AppContext {
 
             store: p.store,
             monitor: p.monitor,
-            transfer: p.transfer,
+            storage: p.storage,
             runner: p.runner,
             workspace: p.workspace,
             checkpoints: p.checkpoints,

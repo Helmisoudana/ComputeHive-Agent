@@ -19,15 +19,25 @@ Les use cases n'importent **aucun** adaptateur : `grep -r "infrastructure" src/a
 
 ## Contrat serveur
 
-`job_id: String`, `attempt_id: i64`, `fencing_token: i64`. `Register` est toujours le premier message de la
-session. Les messages durables (`CommandAck`, `CheckpointSaved`, `Finished`) passent par l'outbox SQLite et
-sont rejoués jusqu'au `Ack` du serveur. Auto-fencing : si le serveur n'envoie plus aucun message pendant
-`lease_ms`, les entraînements locaux sont tués (le serveur doit donc `Ack` les messages, heartbeats inclus).
+`proto/worker.proto` est la copie du contrat serveur, avec la méthode `Communicate` (le serveur doit utiliser le même nom).
+`Register` est le premier message. `CommandAck`, `CheckpointSaved` et `Finished` restent dans l'outbox SQLite jusqu'à
+`Ack(message_id)`. Sans message du serveur pendant le bail, les entraînements sont arrêtés (`FENCED`). Fencing par `attempt_id`.
+
+HTTP (jeton `Authorization: Bearer`) : `PUT`/`GET /api/checkpoints/{job}/attempts/{n}/epochs/{n}`, `GET /api/files/{key}`.
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `AGENT_SERVER_URL` | gRPC | `http://127.0.0.1:9090` |
+| `AGENT_STORAGE_URL` | API HTTP | même hôte, port 8080 (8081 avec le docker-compose M/P) |
+| `AGENT_SCRIPTS_DIR` | scripts des types prédéfinis | `./scripts` |
+| `COMPUTEHIVE_AGENTS_TOKEN` | jeton partagé | vide |
 
 ## Contrat Python (voir `examples/train.py`)
 
-`python <entrypoint> --config job.json [--resume checkpoints/latest.pth]` ; stdout : `PROGRESS epoch= step= loss=`,
-`CHECKPOINT epoch= step= path=`, `DONE result=<chemin relatif>` ; checkpoint à la demande : fichier `TRIGGER_CHECKPOINT`.
+`python <script> --config job.json [--resume checkpoints/latest.pth]` ; stdout : `PROGRESS epoch= total= loss=`,
+`CHECKPOINT epoch= path=` (un par epoch, à partir de 1), `DONE accuracy=`.
+Job utilisateur : répertoire courant du job, code dans `code/`, datasets dans `data/<name>/`.
+`scripts/mnist_train.py` demande PyTorch et torchvision.
 
 ## Compilation et tests
 
