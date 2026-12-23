@@ -1,0 +1,213 @@
+//! Adaptateur StoragePort : API HTTP du serveur, avec le même jeton Bearer que le gRPC.
+use super::artifact_cache::{sha256_file, valid_sha};
+use super::filesystem::set_readonly;
+use crate::application::ports::{ArtifactRow, StoragePort, StorePort};
+use crate::config::Config;
+use crate::domain::{safe_component, JobFile, Resume};
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use reqwest::{header, Body, Client, RequestBuilder, StatusCode};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use tracing::warn;
+
+const ATTEMPTS: u32 = 5;
+
+pub struct HttpStorage {
+    base: String,
+    token: String,
+    client: Client,
+    cfg: Config,
+    store: Arc<dyn StorePort>,
+}
+
+impl HttpStorage {
+    pub fn new(
+        base: String,
+        token: String,
+        cfg: Config,
+        store: Arc<dyn StorePort>,
+    ) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .build()?;
+        Ok(Self {
+            base,
+            token: token.trim().to_string(),
+            client,
+            cfg,
+            store,
+        })
+    }
+
+    fn auth(&self, request: RequestBuilder) -> RequestBuilder {
+        if self.token.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.token)
+        }
+    }
+
+    /// `<job>/attempts/<n>/epochs/<n>` : rien d'autre ne doit entrer dans l'URL.
+    fn checkpoint_url(&self, key: &str) -> Result<String> {
+        let parts: Vec<&str> = key.split('/').collect();
+        match parts.as_slice() {
+            [job, "attempts", a, "epochs", e]
+                if safe_component(job).is_ok()
+                    && a.parse::<u64>().is_ok()
+                    && e.parse::<u32>().is_ok() =>
+            {
+                Ok(format!("{}/api/checkpoints/{key}", self.base))
+            }
+            _ => bail!("clé de checkpoint invalide : {key}"),
+        }
+    }
+
+    /// Télécharge dans le cache (nommé par le sha256), en reprenant un `.part` interrompu.
+    async fn download(
+        &self,
+        url: &str,
+        sha: &str,
+        size: Option<u64>,
+        kind: &str,
+        job_id: &str,
+    ) -> Result<PathBuf> {
+        if !valid_sha(sha) {
+            bail!("sha256 invalide");
+        }
+        if let Some(path) = self.store.artifact_path(sha)? {
+            if sha256_file(&path).await?.eq_ignore_ascii_case(sha) {
+                let _ = self.store.artifact_touch(sha);
+                return Ok(path);
+            }
+        }
+        if let Some(size) = size {
+            let max = self.cfg.cache_quota_gb.saturating_mul(1_000_000_000);
+            self.store.evict(size, max)?;
+            if self.store.artifacts_total_size()?.saturating_add(size) > max {
+                bail!("quota du cache dépassé");
+            }
+        }
+        let dir = self.cfg.cache_dir().join(sha);
+        tokio::fs::create_dir_all(&dir).await?;
+        let part = dir.join("data.part");
+        let mut last = anyhow!("téléchargement échoué");
+        for attempt in 0..ATTEMPTS {
+            match self.try_download(url, &part, size).await {
+                Ok(()) => {
+                    if !sha256_file(&part).await?.eq_ignore_ascii_case(sha) {
+                        let _ = tokio::fs::remove_file(&part).await;
+                        last = anyhow!("sha256 différent (fichier corrompu)");
+                        continue;
+                    }
+                    let data = dir.join("data");
+                    let _ = tokio::fs::remove_file(&data).await;
+                    tokio::fs::rename(&part, &data).await?;
+                    set_readonly(&data);
+                    self.store.artifact_register(&ArtifactRow {
+                        sha256: sha.to_string(),
+                        kind: kind.to_string(),
+                        job_id: job_id.to_string(),
+                        size: tokio::fs::metadata(&data).await?.len(),
+                        origin: "cached".into(),
+                        pinned: false,
+                    })?;
+                    return Ok(data);
+                }
+                Err(e) => {
+                    warn!("GET {url}, essai {} : {e:#}", attempt + 1);
+                    last = e;
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn try_download(&self, url: &str, part: &Path, size: Option<u64>) -> Result<()> {
+        let offset = tokio::fs::metadata(part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if size.is_some_and(|s| s > 0 && offset == s) {
+            return Ok(());
+        }
+        let mut request = self.auth(self.client.get(url));
+        if offset > 0 {
+            request = request.header(header::RANGE, format!("bytes={offset}-"));
+        }
+        let mut response = request.send().await?;
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            tokio::fs::remove_file(part).await?;
+            bail!("plage refusée, on repart de zéro");
+        }
+        if !response.status().is_success() {
+            bail!("HTTP {}", response.status());
+        }
+        let append = response.status() == StatusCode::PARTIAL_CONTENT;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(part)
+            .await?;
+        while let Some(chunk) = response.chunk().await? {
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StoragePort for HttpStorage {
+    async fn upload_checkpoint(&self, key: &str, path: &Path, sha: &str, size: u64) -> Result<()> {
+        let url = self.checkpoint_url(key)?;
+        let mut last = anyhow!("dépôt échoué");
+        for attempt in 0..ATTEMPTS {
+            let file = tokio::fs::File::open(path)
+                .await
+                .context("checkpoint illisible")?;
+            let sent = self
+                .auth(self.client.put(&url))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, size)
+                .header("X-Checkpoint-Sha256", sha)
+                .body(Body::wrap_stream(ReaderStream::new(file)))
+                .send()
+                .await;
+            match sent {
+                Ok(r) if r.status().is_success() => return Ok(()),
+                // Refus définitif (jeton, clé, contenu) : inutile de réessayer.
+                Ok(r) if r.status().is_client_error() => {
+                    bail!("dépôt refusé : HTTP {}", r.status())
+                }
+                Ok(r) => last = anyhow!("HTTP {}", r.status()),
+                Err(e) => last = e.into(),
+            }
+            warn!("PUT {url}, essai {} : {last:#}", attempt + 1);
+            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+        }
+        Err(last)
+    }
+
+    async fn fetch_checkpoint(&self, resume: &Resume, job_id: &str) -> Result<PathBuf> {
+        let url = self.checkpoint_url(&resume.key)?;
+        self.download(&url, &resume.sha256, None, "checkpoint", job_id)
+            .await
+    }
+
+    async fn fetch_file(&self, file: &JobFile, job_id: &str) -> Result<PathBuf> {
+        safe_component(&file.key)?;
+        let url = format!("{}/api/files/{}", self.base, file.key);
+        self.download(&url, &file.sha256, Some(file.size_bytes), "file", job_id)
+            .await
+    }
+}
