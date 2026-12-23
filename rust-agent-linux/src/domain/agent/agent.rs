@@ -35,6 +35,8 @@ pub enum AgentMsg {
         message: String,
         accuracy: f64,
         last_checkpoint_epoch: i32,
+        #[serde(default)]
+        log_tail: String,
     },
     CommandAck {
         command_id: String,

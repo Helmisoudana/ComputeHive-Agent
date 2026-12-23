@@ -81,6 +81,7 @@ pub struct JobOutcome {
     pub message: String,
     pub accuracy: f64,
     pub last_checkpoint_epoch: i32,
+    pub log_tail: String,
 }
 
 impl JobOutcome {
@@ -90,6 +91,7 @@ impl JobOutcome {
             message: message.into(),
             accuracy: 0.0,
             last_checkpoint_epoch: 0,
+            log_tail: String::new(),
         }
     }
     pub fn failed(message: impl Into<String>) -> Self {

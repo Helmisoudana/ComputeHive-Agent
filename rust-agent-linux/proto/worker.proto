@@ -110,6 +110,7 @@ message Finished {
   string  result_key        = 7;
   string  result_sha256     = 8;
   int64   result_size_bytes = 9;
+  string log_tail = 10;  // si FAILED : fin de stdout/stderr, 32 Ko max
 }
 
 enum Outcome {

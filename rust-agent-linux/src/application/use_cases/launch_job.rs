@@ -147,6 +147,7 @@ fn spawn_supervised(ctx: &Arc<AppContext>, l: LaunchJob, ctl_rx: mpsc::Receiver<
                 message: format!("superviseur interrompu: {e}"),
                 accuracy: 0.0,
                 last_checkpoint_epoch: 0,
+                log_tail: String::new(),
             });
         }
     });

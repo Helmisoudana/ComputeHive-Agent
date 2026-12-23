@@ -1,21 +1,17 @@
 //! Adaptateur ProcessRunnerPort : lance `python <entrypoint> --config job.json [--resume ...]`.
+use super::log_tail::{next_line, LogTail};
 use super::process_manager::kill_tree;
 use super::stdout_parser::parse_line;
 use crate::application::ports::{ProcessEvent, ProcessRunnerPort, ProcessSpec, RunningProcess};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::{
-    collections::VecDeque,
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    sync::mpsc,
-};
+use tokio::{io::BufReader, process::Command, sync::mpsc};
 use tracing::debug;
 
 pub const TRIGGER_FILE: &str = "TRIGGER_CHECKPOINT";
@@ -47,12 +43,18 @@ impl ProcessRunnerPort for PythonRunner {
             cmd.env("CUDA_VISIBLE_DEVICES", g.join(","));
         }
         cmd.env("PYTHONUNBUFFERED", "1")
+            // Windows : sans cela, les pipes utilisent la page de code locale (cp1252).
+            .env("PYTHONUTF8", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0); // pgid == pid : kill_tree peut tuer tout le groupe
+
+        // les secrets de l'agent ne doivent pas être visibles du script
+        cmd.env_remove("COMPUTEHIVE_AGENTS_TOKEN")
+            .env_remove("AGENT_TICKET_SECRET");
 
         let mut child = cmd
             .spawn()
@@ -62,12 +64,17 @@ impl ProcessRunnerPort for PythonRunner {
         let stderr = child.stderr.take().context("stderr")?;
         let (tx, rx) = mpsc::channel::<ProcessEvent>(256);
 
+        let log = Arc::new(Mutex::new(LogTail::default())); // stdout + stderr
+        let err = Arc::new(Mutex::new(LogTail::default())); // stderr seul
+
         // stdout -> événements
         let tx_out = tx.clone();
+        let log_out = log.clone();
         let out_task = tokio::spawn(async move {
-            let mut r = BufReader::new(stdout).lines();
-            while let Ok(Some(s)) = r.next_line().await {
+            let mut r = BufReader::new(stdout);
+            while let Some(s) = next_line(&mut r).await {
                 debug!("py: {s}");
+                log_out.lock().unwrap().push(&s);
                 if let Some(ev) = parse_line(&s) {
                     if tx_out.send(ev).await.is_err() {
                         break;
@@ -75,17 +82,13 @@ impl ProcessRunnerPort for PythonRunner {
                 }
             }
         });
-        // stderr -> 30 dernières lignes pour le diagnostic
-        let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let tail2 = tail.clone();
+
+        let (log_err, err_only) = (log.clone(), err.clone());
         let err_task = tokio::spawn(async move {
-            let mut r = BufReader::new(stderr).lines();
-            while let Ok(Some(s)) = r.next_line().await {
-                let mut t = tail2.lock().unwrap();
-                t.push_back(s);
-                if t.len() > 30 {
-                    t.pop_front();
-                }
+            let mut r = BufReader::new(stderr);
+            while let Some(s) = next_line(&mut r).await {
+                log_err.lock().unwrap().push(&s);
+                err_only.lock().unwrap().push(&s);
             }
         });
 
@@ -109,18 +112,14 @@ impl ProcessRunnerPort for PythonRunner {
                 out_task.abort();
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), err_task).await;
-            let stderr_tail = tail
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = err.lock().unwrap().last(30);
+            let log_tail = log.lock().unwrap().last(usize::MAX);
             let _ = tx
                 .send(ProcessEvent::Exited {
                     success: status.map(|s| s.success()).unwrap_or(false),
                     code: status.and_then(|s| s.code()),
                     stderr_tail,
+                    log_tail,
                 })
                 .await;
         });

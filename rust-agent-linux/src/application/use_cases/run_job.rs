@@ -29,6 +29,7 @@ struct Exit {
     success: bool,
     code: Option<i32>,
     stderr_tail: String,
+    log_tail: String,
 }
 
 /// `STOPPED` est réservé aux ordres du serveur ; l'arrêt de l'agent est une interruption.
@@ -82,6 +83,7 @@ pub async fn run_job(ctx: Arc<AppContext>, l: LaunchJob, mut ctl: mpsc::Receiver
         message: outcome.message,
         accuracy: outcome.accuracy,
         last_checkpoint_epoch: outcome.last_checkpoint_epoch,
+        log_tail: outcome.log_tail,
     });
 }
 
@@ -199,7 +201,7 @@ async fn execute(
                 None => {
                     events_open = false;
                     if exit.is_none() {
-                        exit = Some(Exit { success: false, code: None, stderr_tail: "canal d'événements fermé sans code de sortie".into() });
+                        exit = Some(Exit { success: false, code: None, stderr_tail: "canal d'événements fermé sans code de sortie".into(), log_tail: String::new() });
                     }
                 }
                 Some(ProcessEvent::Progress { epoch, total, loss }) => {
@@ -231,8 +233,8 @@ async fn execute(
                 Some(ProcessEvent::Done { accuracy, result }) => {
                     done = Some((accuracy.filter(|v| v.is_finite()).unwrap_or(0.0), result));
                 }
-                Some(ProcessEvent::Exited { success, code, stderr_tail }) => {
-                    exit = Some(Exit { success, code, stderr_tail });
+                Some(ProcessEvent::Exited { success, code, stderr_tail, log_tail }) => {
+                    exit = Some(Exit { success, code, stderr_tail, log_tail });
                 }
             },
             rep = rep_rx.recv(), if pending > 0 => {
@@ -301,13 +303,17 @@ async fn execute(
     if let Some(r) = stop_reason {
         return Ok(JobOutcome::new(stop_status(&r), r));
     }
-    if timed_out {
-        return Ok(JobOutcome::failed("durée maximale dépassée"));
-    }
-    Ok(JobOutcome::failed(format!(
-        "code={:?} done_signal={} stderr:\n{}",
-        exit.code,
-        done.is_some(),
-        exit.stderr_tail
-    )))
+    let message = if timed_out {
+        "durée maximale dépassée".to_string()
+    } else {
+        format!(
+            "code={:?} done_signal={} stderr:\n{}",
+            exit.code,
+            done.is_some(),
+            exit.stderr_tail
+        )
+    };
+    let mut outcome = JobOutcome::failed(message);
+    outcome.log_tail = exit.log_tail;
+    Ok(outcome)
 }

@@ -37,6 +37,7 @@ pub enum ProcessEvent {
         success: bool,
         code: Option<i32>,
         stderr_tail: String,
+        log_tail: String,
     },
 }
 

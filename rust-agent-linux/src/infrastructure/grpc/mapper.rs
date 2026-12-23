@@ -152,6 +152,7 @@ pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
             message,
             accuracy,
             last_checkpoint_epoch,
+            log_tail,
         } => {
             let outcome = match status.as_str() {
                 "completed" | "succeeded" => pb::Outcome::Succeeded,
@@ -169,6 +170,11 @@ pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
             };
 
             P::Finished(pb::Finished {
+                log_tail: if outcome == pb::Outcome::Failed {
+                    log_tail
+                } else {
+                    String::new()
+                },
                 job_id: job.job_id,
                 attempt_id: job.attempt_id,
                 outcome: outcome as i32,
