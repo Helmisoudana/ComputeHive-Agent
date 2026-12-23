@@ -93,3 +93,6 @@ if os.environ.get("AGENT_SIMULATE") == "1":
     simulate()
 else:
     train()
+    # Sous Windows, PyTorch CUDA peut planter (0xC0000005) pendant la fermeture de Python, alors que tout est
+    # terminé : on sort sans cette étape. Une erreur dans train() garde, elle, son code d'échec.
+    os._exit(0)

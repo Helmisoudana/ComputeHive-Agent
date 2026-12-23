@@ -6,4 +6,5 @@ pub mod p2p;
 pub mod process;
 pub mod security;
 pub mod storage;
+#[cfg(target_os = "linux")]
 pub mod tray;

@@ -20,7 +20,8 @@ pub fn set_readonly(path: &Path) {
     }
 }
 
-fn set_writable(path: &Path) {
+/// Windows refuse de supprimer ou de remplacer un fichier en lecture seule.
+pub fn set_writable(path: &Path) {
     if let Ok(meta) = std::fs::metadata(path) {
         let mut p = meta.permissions();
         #[allow(clippy::permissions_set_readonly_false)]

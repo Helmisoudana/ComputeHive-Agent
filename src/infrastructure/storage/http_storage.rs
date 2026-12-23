@@ -1,6 +1,6 @@
 //! Adaptateur StoragePort : API HTTP du serveur, avec le même jeton Bearer que le gRPC.
 use super::artifact_cache::{sha256_file, valid_sha};
-use super::filesystem::set_readonly;
+use super::filesystem::{set_readonly, set_writable};
 use crate::application::ports::{ArtifactRow, StoragePort, StorePort};
 use crate::config::Config;
 use crate::domain::{safe_component, JobFile, Resume};
@@ -107,6 +107,7 @@ impl HttpStorage {
                         continue;
                     }
                     let data = dir.join("data");
+                    set_writable(&data);
                     let _ = tokio::fs::remove_file(&data).await;
                     tokio::fs::rename(&part, &data).await?;
                     set_readonly(&data);

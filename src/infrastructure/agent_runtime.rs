@@ -17,6 +17,7 @@ use crate::infrastructure::storage::artifact_cache::FsArtifacts;
 use crate::infrastructure::storage::filesystem::FsWorkspace;
 use crate::infrastructure::storage::http_storage::HttpStorage;
 use crate::infrastructure::storage::sqlite_repository::SqliteStore;
+#[cfg(target_os = "linux")]
 use crate::infrastructure::tray;
 
 use anyhow::{bail, Result};
@@ -152,7 +153,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Rejeu de l'outbox.
     tokio::spawn(outbox_loop(ctx.clone()));
 
-    // System Tray KDE Plasma.
+    // System Tray KDE Plasma (Linux uniquement).
+    #[cfg(target_os = "linux")]
     let tray_task = tokio::spawn({
         let tray_ctx = ctx.clone();
 
@@ -163,6 +165,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
     });
 
+    #[cfg(target_os = "linux")]
     info!("ComputeHive System Tray démarré");
 
     tokio::select! {
@@ -198,6 +201,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             ).await;
 
             // Arrêt de la tâche Tray.
+            #[cfg(target_os = "linux")]
             tray_task.abort();
 
             info!("ComputeHive Agent arrêté");

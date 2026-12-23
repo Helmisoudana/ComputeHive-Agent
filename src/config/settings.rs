@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+/// Sous Windows, `python3` désigne le plus souvent le raccourci du Microsoft Store, pas Python.
+pub const DEFAULT_PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 #[derive(Clone, Debug, clap::Args)]
 pub struct Config {
     #[arg(
@@ -29,7 +32,7 @@ pub struct Config {
     pub p2p_advertise_host: String,
     #[arg(long, env = "AGENT_TICKET_SECRET", default_value = "change-me")]
     pub ticket_secret: String,
-    #[arg(long, env = "AGENT_PYTHON", default_value = "python3")]
+    #[arg(long, env = "AGENT_PYTHON", default_value = DEFAULT_PYTHON)]
     pub python: String,
     #[arg(long, env = "AGENT_MAX_JOBS", default_value_t = 1)]
     pub max_jobs: usize,

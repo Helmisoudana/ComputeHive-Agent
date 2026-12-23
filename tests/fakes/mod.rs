@@ -4,7 +4,7 @@ pub mod mock_server;
 
 use rust_agent::application::context::{AppContext, Ports};
 use rust_agent::application::ports::MonitorPort;
-use rust_agent::config::Config;
+use rust_agent::config::{Config, DEFAULT_PYTHON};
 use rust_agent::infrastructure::checkpoint::checkpoint_manager::FsCheckpoints;
 use rust_agent::infrastructure::grpc::grpc_client::GrpcServer;
 use rust_agent::infrastructure::monitoring::cpu_monitor::SysMonitor;
@@ -33,7 +33,7 @@ pub fn test_config(dir: &Path, server_url: &str) -> Config {
         p2p_bind: format!("127.0.0.1:{}", free_port()),
         p2p_advertise_host: "127.0.0.1".into(),
         ticket_secret: "test-secret".into(),
-        python: "python3".into(),
+        python: DEFAULT_PYTHON.into(),
         max_jobs: 1,
         cache_quota_gb: 50,
         min_free_gb: 0,
