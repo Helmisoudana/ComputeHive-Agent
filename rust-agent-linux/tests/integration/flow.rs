@@ -43,18 +43,24 @@ async fn http(blobs: Blobs) -> String {
                         break i + 4;
                     }
                 };
-                let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
-                let mut words = head.split_whitespace();
-                let method = words.next().unwrap().to_string();
-                let path = String::from_utf8_lossy(&buf[..head_end])
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .to_string();
-                let length: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "))
-                    .map_or(0, |v| v.trim().parse().unwrap());
+                // Parse les en-têtes sans supposer un espace précis après `:`.
+                // Le mock doit accepter les variantes de formatage HTTP valides.
+                let head_raw = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let head = head_raw.to_ascii_lowercase();
+                let mut words = head_raw.split_whitespace();
+                let method = words.next().unwrap_or_default().to_ascii_lowercase();
+                let path = words.next().unwrap_or_default().to_string();
+                let header_value = |name: &str| -> Option<String> {
+                    head_raw
+                        .split("\r\n")
+                        .skip(1)
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.trim().to_string())
+                };
+                let length = header_value("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
                 let mut body = buf[head_end..].to_vec();
                 while body.len() < length {
                     let n = socket.read(&mut chunk).await.unwrap();
@@ -63,6 +69,7 @@ async fn http(blobs: Blobs) -> String {
                     }
                     body.extend_from_slice(&chunk[..n]);
                 }
+                body.truncate(length.min(body.len()));
                 let (status, out) = if !head.contains("authorization: bearer test-token") {
                     ("401 Unauthorized", vec![])
                 } else if method == "get" && path.ends_with("/attempts/0/epochs/0") {
@@ -70,10 +77,34 @@ async fn http(blobs: Blobs) -> String {
                     ("400 Bad Request", vec![])
                 } else if method == "put" && path.contains("/job-fail/") {
                     ("404 Not Found", vec![])
-                } else if method == "put" {
-                    assert!(head.contains(&format!("x-checkpoint-sha256: {}", sha(&body))));
+                } else if method == "put" && path.starts_with("/api/checkpoints/") {
+                    let expected = sha(&body);
+                    let received = header_value("x-checkpoint-sha256");
+                    assert_eq!(body.len(), length, "corps HTTP checkpoint incomplet");
+                    assert_eq!(
+                        received.as_deref(),
+                        Some(expected.as_str()),
+                        "le SHA-256 du header doit correspondre au corps HTTP"
+                    );
                     blobs.lock().unwrap().insert(path, body);
                     ("201 Created", vec![])
+                } else if method == "put" && path.starts_with("/api/files/") {
+                    let expected = path.rsplit('/').next().unwrap_or_default().to_string();
+                    let actual = sha(&body);
+                    assert_eq!(
+                        expected, actual,
+                        "le hash du résultat doit correspondre à son contenu"
+                    );
+                    let size = body.len();
+                    blobs.lock().unwrap().insert(path, body);
+                    // Même contrat que FileUploadController : FileReceipt(key, sha256, sizeBytes).
+                    let receipt = format!(
+                        r#"{{"key":"{expected}","sha256":"{expected}","sizeBytes":{size}}}"#
+                    )
+                    .into_bytes();
+                    ("201 Created", receipt)
+                } else if method == "put" {
+                    ("404 Not Found", vec![])
                 } else {
                     match blobs.lock().unwrap().get(&path) {
                         Some(data) => ("200 OK", data.clone()),
@@ -200,6 +231,17 @@ async fn predefined_job_runs_to_success() {
             .join("agent-data/work/job-1/1/checkpoints/epoch_8.pth")
             .exists(),
         "le modèle final doit rester disponible localement"
+    );
+    assert!(
+        finished.result_sha256.len() == 64,
+        "le SHA-256 du résultat final doit être transmis dans Finished"
+    );
+    assert!(
+        blobs
+            .lock()
+            .unwrap()
+            .contains_key(&format!("/api/files/{}", finished.result_sha256)),
+        "le résultat final doit être envoyé au stockage central"
     );
 }
 

@@ -37,6 +37,12 @@ pub enum AgentMsg {
         last_checkpoint_epoch: i32,
         #[serde(default)]
         log_tail: String,
+        #[serde(default)]
+        result_key: String,
+        #[serde(default)]
+        result_sha256: String,
+        #[serde(default)]
+        result_size_bytes: u64,
     },
     CommandAck {
         command_id: String,

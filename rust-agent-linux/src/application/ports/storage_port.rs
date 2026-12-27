@@ -24,6 +24,8 @@ pub trait StoragePort: Send + Sync {
         sha256: &str,
         size: u64,
     ) -> Result<()>;
+    /// Dépose le résultat final sous sa clé SHA-256 dans /api/files/{sha256}.
+    async fn upload_result(&self, path: &Path, sha256: &str, size: u64) -> Result<()>;
     /// Télécharge (et vérifie) le checkpoint de reprise ; renvoie le chemin en cache.
     async fn fetch_checkpoint(&self, resume: &Resume, job_id: &str) -> Result<PathBuf>;
     /// Télécharge (et vérifie) un fichier CODE ou DATASET, avec reprise par Range.

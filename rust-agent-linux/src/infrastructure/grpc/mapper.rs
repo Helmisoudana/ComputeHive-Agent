@@ -153,6 +153,9 @@ pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
             accuracy,
             last_checkpoint_epoch,
             log_tail,
+            result_key,
+            result_sha256,
+            result_size_bytes,
         } => {
             let outcome = match status.as_str() {
                 "completed" | "succeeded" => pb::Outcome::Succeeded,
@@ -181,10 +184,9 @@ pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
                 accuracy,
                 error,
                 last_checkpoint_epoch,
-                // Le serveur n'a pas encore de route de dépôt des résultats.
-                result_key: String::new(),
-                result_sha256: String::new(),
-                result_size_bytes: 0,
+                result_key,
+                result_sha256,
+                result_size_bytes: result_size_bytes as i64,
             })
         }
 

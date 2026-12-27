@@ -345,6 +345,73 @@ impl StoragePort for HttpStorage {
         Err(last)
     }
 
+    async fn upload_result(&self, path: &Path, sha: &str, size: u64) -> Result<()> {
+        if !valid_sha(sha) {
+            bail!("sha256 du résultat invalide");
+        }
+        let url = format!("{}/api/files/{sha}", self.base_url());
+        let mut last = anyhow!("dépôt du résultat échoué");
+
+        for attempt in 0..ATTEMPTS {
+            let actual_size = tokio::fs::metadata(path)
+                .await
+                .with_context(|| format!("résultat introuvable: {}", path.display()))?
+                .len();
+            if actual_size != size {
+                bail!("le résultat a changé avant l'upload: taille attendue {size}, actuelle {actual_size}");
+            }
+            let file = tokio::fs::File::open(path)
+                .await
+                .with_context(|| format!("résultat illisible: {}", path.display()))?;
+            let response = self
+                .auth(self.client.put(&url))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, size)
+                .body(Body::wrap_stream(ReaderStream::new(file)))
+                .send()
+                .await;
+            match response {
+                Ok(r) if r.status().is_success() => {
+                    // Le backend répond avec le reçu (key, sha256, sizeBytes).
+                    let status = r.status();
+                    let receipt: serde_json::Value = r
+                        .json()
+                        .await
+                        .context("réponse de dépôt du résultat invalide")?;
+                    let received_sha = receipt
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let received_size = receipt
+                        .get("sizeBytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(u64::MAX);
+                    if !received_sha.eq_ignore_ascii_case(sha) || received_size != size {
+                        bail!("reçu serveur incohérent (HTTP {status}): sha={received_sha}, taille={received_size}");
+                    }
+                    return Ok(());
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    if !is_retryable_status(status) {
+                        let body = r.text().await.unwrap_or_default();
+                        bail!("dépôt du résultat refusé : HTTP {status} {body}");
+                    }
+                    last = anyhow!("HTTP {status}");
+                }
+                Err(e) => last = e.into(),
+            }
+            warn!(
+                "PUT {url}, dépôt résultat, essai {} : {last:#}",
+                attempt + 1
+            );
+            if attempt + 1 < ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            }
+        }
+        Err(last)
+    }
+
     async fn fetch_checkpoint(&self, resume: &Resume, job_id: &str) -> Result<PathBuf> {
         let url = self.checkpoint_url(&resume.key)?;
 

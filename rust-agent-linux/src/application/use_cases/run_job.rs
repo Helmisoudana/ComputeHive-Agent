@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, Semaphore},
+    sync::mpsc,
     time::{sleep_until, Instant},
 };
 use tracing::{error, info, warn};
@@ -83,13 +83,16 @@ pub async fn run_job(ctx: Arc<AppContext>, l: LaunchJob, mut ctl: mpsc::Receiver
         accuracy: outcome.accuracy,
         last_checkpoint_epoch: outcome.last_checkpoint_epoch,
         log_tail: outcome.log_tail.clone(),
+        result_key: outcome.result_key.clone().unwrap_or_default(),
+        result_sha256: outcome.result_sha256.clone().unwrap_or_default(),
+        result_size_bytes: outcome.result_size_bytes,
     });
 
     // Un job en échec garde son répertoire pour diagnostic ; les autres ne sont nettoyés
     // qu'une fois le message Finished réellement écrit dans l'outbox.
-    // Conserver le workspace si un résultat explicite OU un checkpoint final a été produit.
-    // MNIST et certains scripts prédéfinis annoncent DONE sans `result=...` :
-    // leur dernier checkpoint reste néanmoins le modèle final récupérable localement.
+    // Conserver le workspace si le job a produit un résultat final téléversé.
+    // Le dernier checkpoint peut également rester utile au diagnostic si aucun résultat final
+    // n’a été annoncé par le script.
     let keep_result = outcome.status == "completed"
         && (outcome.message.starts_with("result:") || outcome.last_checkpoint_epoch > 0);
     if finished_persisted && outcome.status != "failed" && !keep_result {
@@ -228,9 +231,56 @@ async fn execute(
     ctx.store.job_save(&rec)?;
     info!("job {} lancé (pid {:?})", l.job_id, pid);
 
-    let (rep_tx, mut rep_rx) = mpsc::channel::<Rep>(16);
-    let sem = Arc::new(Semaphore::new(1)); // réplications séquentielles, dans l'ordre
+    let (rep_tx, mut rep_rx) = mpsc::channel::<Rep>(256);
+    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel::<(i32, String)>(256);
     let local_ckpts: Arc<Mutex<VecDeque<PathBuf>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    // Un seul worker consomme la file FIFO. Des tâches spawnées séparément avec un
+    // Semaphore(1) ne garantissent pas l'ordre d'acquisition : une epoch récente
+    // pouvait être déposée avant une epoch plus ancienne.
+    let worker_ctx = ctx.clone();
+    let worker_jref = jref.clone();
+    let worker_job_dir = job_dir.clone();
+    let worker_local = local_ckpts.clone();
+    let worker_last_epoch = last_epoch.clone();
+    let worker_rec = rec.clone();
+    let checkpoint_worker = tokio::spawn(async move {
+        while let Some((epoch, path)) = checkpoint_rx.recv().await {
+            let result = save_checkpoint::replicate(
+                &worker_ctx,
+                &worker_jref,
+                &worker_job_dir,
+                epoch,
+                &path,
+                &worker_local,
+                &worker_last_epoch,
+                worker_rec.clone(),
+            )
+            .await;
+
+            let (ok, error) = match result {
+                Ok(()) => (true, None),
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    error!("dépôt du checkpoint epoch {epoch} échoué: {message}");
+                    (false, Some(message))
+                }
+            };
+
+            if rep_tx
+                .send(Rep {
+                    ok,
+                    epoch,
+                    path,
+                    error,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
 
     let mut exit: Option<Exit> = None;
     let mut events_open = true;
@@ -278,43 +328,14 @@ async fn execute(
                 }
                 Some(ProcessEvent::Checkpoint { epoch, path }) => {
                     pending += 1;
-                    let (ctx2, jref2, dir2, local2, rep_tx2, sem2, last2, rec2) = (
-                        ctx.clone(), jref.clone(), job_dir.clone(), local_ckpts.clone(),
-                        rep_tx.clone(), sem.clone(), last_epoch.clone(), rec.clone(),
-                    );
-                    tokio::spawn(async move {
-                        let _p = sem2.acquire().await;
-
-                        let result = save_checkpoint::replicate(
-                            &ctx2,
-                            &jref2,
-                            &dir2,
-                            epoch,
-                            &path,
-                            &local2,
-                            &last2,
-                            rec2,
-                        )
-                        .await;
-
-                        let (ok, error_message) = match result {
-                            Ok(()) => (true, None),
-                            Err(e) => {
-                                let message = format!("{e:#}");
-                                error!(
-                                    "dépôt du checkpoint epoch {epoch} échoué: {message}"
-                                );
-                                (false, Some(message))
-                            }
-                        };
-
-                        let _ = rep_tx2.send(Rep {
-                            ok,
-                            epoch,
-                            path,
-                            error: error_message,
-                        }).await;
-                    });
+                    if checkpoint_tx.send((epoch, path.clone())).await.is_err() {
+                        pending -= 1;
+                        let reason = "worker de réplication des checkpoints arrêté".to_string();
+                        failed_checkpoints.push((epoch, path, reason));
+                        if exit.is_none() {
+                            kill("worker checkpoint indisponible");
+                        }
+                    }
                 }
                 Some(ProcessEvent::Done { accuracy, result }) => {
                     done = Some((accuracy.filter(|v| v.is_finite()).unwrap_or(0.0), result));
@@ -385,6 +406,13 @@ async fn execute(
         }
     }
 
+    // pending == 0 signifie que chaque élément envoyé a reçu son résultat.
+    // Fermer la file puis joindre le worker avant la dernière tentative séquentielle.
+    drop(checkpoint_tx);
+    if let Err(e) = checkpoint_worker.await {
+        warn!("worker checkpoint terminé anormalement: {e}");
+    }
+
     ctx.runner.clear_checkpoint_request(&job_dir).await;
     let exit = exit.expect("boucle terminée => exit défini");
 
@@ -438,9 +466,46 @@ async fn execute(
     if exit.success {
         if let Some((accuracy, result)) = done {
             let mut outcome = JobOutcome::completed(accuracy);
-            if let Some(rel) = result {
-                info!("résultat conservé dans {} : {rel}", job_dir.display());
-                outcome.message = format!("result:{rel}");
+            // DONE result=... est prioritaire. Si le script n'annonce pas de résultat,
+            // le dernier checkpoint conservé devient le modèle final téléchargeable.
+            let result_path = if let Some(rel) = result {
+                Some(
+                    ctx.workspace
+                        .resolve(&job_dir, &rel)
+                        .with_context(|| format!("chemin de résultat invalide: {rel}"))?,
+                )
+            } else {
+                local_ckpts.lock().unwrap().back().cloned()
+            };
+
+            if let Some(path) = result_path {
+                let metadata = tokio::fs::metadata(&path)
+                    .await
+                    .with_context(|| format!("résultat final absent: {}", path.display()))?;
+                if !metadata.is_file() || metadata.len() == 0 {
+                    anyhow::bail!(
+                        "le résultat final est vide ou n'est pas un fichier: {}",
+                        path.display()
+                    );
+                }
+                let size = metadata.len();
+                let sha = ctx.artifacts.hash_file(&path).await?;
+                // Le fichier est envoyé au stockage central AVANT Finished. Le serveur
+                // vérifiera lui-même l'empreinte et la taille avant de l'associer au job.
+                ctx.storage
+                    .upload_result(&path, &sha, size)
+                    .await
+                    .context("upload du résultat final vers ComputeHive")?;
+                outcome.result_key = Some(sha.clone());
+                outcome.result_sha256 = Some(sha.clone());
+                outcome.result_size_bytes = size;
+                outcome.message = format!("result:{sha}");
+                info!(
+                    "résultat final envoyé au serveur: sha256={sha}, size={size}, path={}",
+                    path.display()
+                );
+            } else {
+                warn!("job {} terminé sans DONE result=... ni checkpoint final; aucun résultat téléchargeable", l.job_id);
             }
             return Ok(outcome);
         }

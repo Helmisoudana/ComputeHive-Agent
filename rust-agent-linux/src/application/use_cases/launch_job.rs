@@ -171,6 +171,9 @@ fn spawn_supervised(ctx: &Arc<AppContext>, l: LaunchJob, ctl_rx: mpsc::Receiver<
                 accuracy: 0.0,
                 last_checkpoint_epoch: 0,
                 log_tail: String::new(),
+                result_key: String::new(),
+                result_sha256: String::new(),
+                result_size_bytes: 0,
             });
         }
     });

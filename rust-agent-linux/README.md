@@ -131,3 +131,18 @@ code.zip
 ```
 
 Le worker doit disposer d'un Python compatible et du module `venv` (sur openSUSE, vérifier que le paquet fournissant `venv` pour cette version de Python est installé). Le fichier `scripts/requirements.txt` fourni installe PyTorch et torchvision pour MNIST ; pour une machine GPU, adapter les versions et l'index PyTorch au pilote/runtime CUDA installés. Le worker doit avoir accès à l'index pip configuré.
+
+
+## Publication du résultat final vers ComputeHive
+
+À la fin d'un entraînement, le script Python doit écrire une ligne de protocole, par exemple :
+
+```text
+DONE accuracy=0.95 result=checkpoints/model_final.pth
+```
+
+L'agent résout le chemin dans le workspace du job, calcule le SHA-256, puis envoie le fichier au serveur avec `PUT /api/files/{sha256}` et le jeton Bearer des agents. Il attend et vérifie le reçu (`sha256`, `sizeBytes`) avant d'envoyer le message gRPC `Finished` avec `result_key`, `result_sha256` et `result_size_bytes`. Le backend vérifie ensuite que le fichier existe dans FileStore avant de marquer le job comme réussi.
+
+Si `DONE` ne contient pas `result=...`, le dernier checkpoint confirmé est utilisé comme résultat final lorsqu'il existe. Sans résultat ni checkpoint, le job peut réussir mais ne disposera pas de fichier téléchargeable.
+
+Le téléchargement côté utilisateur est exposé par le backend sur `GET /api/jobs/{jobId}/result` (authentification utilisateur et contrôle du propriétaire du job).
