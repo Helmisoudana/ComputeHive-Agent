@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 struct Rep {
     ok: bool,
     epoch: i32,
+    path: String,
     error: Option<String>,
 }
 
@@ -69,23 +70,32 @@ pub async fn run_job(ctx: Arc<AppContext>, l: LaunchJob, mut ctl: mpsc::Receiver
         l.job_id, outcome.status, outcome.message
     );
 
-    // Un job en échec garde son répertoire pour diagnostic ; les autres sont nettoyés.
-    let keep_result = outcome.status == "completed" && outcome.message.starts_with("result:");
-    if outcome.status != "failed" && !keep_result {
-        ctx.workspace.remove_job_dir(&l.job_id, l.attempt_id).await;
-    }
-    let _ = ctx.store.job_remove(&l.job_id);
     // IMPORTANT : libérer l'emplacement AVANT d'annoncer la fin. Sinon, si le serveur relance tout
     // de suite une nouvelle tentative, elle est rejetée (`other_attempt_running` / `busy`).
+    let _ = ctx.store.job_remove(&l.job_id);
     ctx.release_job(&l.job_id, l.attempt_id);
-    ctx.durable(AgentMsg::Finished {
+
+    // Le résultat final doit être persisté dans l'outbox avant tout nettoyage local.
+    let finished_persisted = ctx.durable(AgentMsg::Finished {
         job: jref,
-        status: outcome.status,
-        message: outcome.message,
+        status: outcome.status.clone(),
+        message: outcome.message.clone(),
         accuracy: outcome.accuracy,
         last_checkpoint_epoch: outcome.last_checkpoint_epoch,
-        log_tail: outcome.log_tail,
+        log_tail: outcome.log_tail.clone(),
     });
+
+    // Un job en échec garde son répertoire pour diagnostic ; les autres ne sont nettoyés
+    // qu'une fois le message Finished réellement écrit dans l'outbox.
+    let keep_result = outcome.status == "completed" && outcome.message.starts_with("result:");
+    if finished_persisted && outcome.status != "failed" && !keep_result {
+        ctx.workspace.remove_job_dir(&l.job_id, l.attempt_id).await;
+    } else if !finished_persisted {
+        warn!(
+            "job {} : Finished non persisté dans l'outbox ; répertoire local conservé",
+            l.job_id
+        );
+    }
 }
 
 async fn prepare(ctx: &Arc<AppContext>, l: &LaunchJob, job_dir: &Path) -> Result<PathBuf> {
@@ -136,8 +146,16 @@ async fn execute(
             tokio::select! {
                 r = &mut prep => match r {
                     Ok(path) => { entrypoint = path; break; }
-                    // Fichier ou checkpoint indisponible : le job doit repartir, pas échouer.
-                    Err(e) => return Ok(JobOutcome::new("interrupted", format!("préparation: {e:#}"))),
+                    Err(e) => {
+                        // Réseau/HTTP temporaire : le scheduler peut réattribuer le job.
+                        // Erreur définitive (404, 401, script absent, ZIP invalide...) : FAILED.
+                        let status = if crate::infrastructure::storage::http_storage::is_retryable_error(&e) {
+                            "interrupted"
+                        } else {
+                            "failed"
+                        };
+                        return Ok(JobOutcome::new(status, format!("préparation: {e:#}")));
+                    }
                 },
                 c = ctl.recv() => match c {
                     Some(JobCtl::Stop { reason, .. }) => return Ok(JobOutcome::new(stop_status(&reason), reason)),
@@ -178,7 +196,9 @@ async fn execute(
     let mut events_open = true;
     let mut ctl_open = true;
     let mut pending = 0usize;
-    let mut checkpoint_failure: Option<String> = None;
+    // Les checkpoints échoués restent sur disque et sont retentés une fois
+    // après la fin des réplications déjà en vol.
+    let mut failed_checkpoints: Vec<(i32, String, String)> = Vec::new();
     let mut stop_reason: Option<String> = None;
     let mut kill_after_ckpt = false;
     let mut trigger_epoch = 0i32;
@@ -251,6 +271,7 @@ async fn execute(
                         let _ = rep_tx2.send(Rep {
                             ok,
                             epoch,
+                            path,
                             error: error_message,
                         }).await;
                     });
@@ -267,13 +288,12 @@ async fn execute(
 
                 if let Some(r) = rep {
                     if !r.ok {
-                        let reason = format!(
-                            "dépôt du checkpoint impossible (epoch {}): {}",
-                            r.epoch,
-                            r.error.unwrap_or_else(|| "erreur inconnue".into())
+                        let detail = r.error.unwrap_or_else(|| "erreur inconnue".into());
+                        warn!(
+                            "checkpoint epoch {} conservé localement pour une dernière tentative : {}",
+                            r.epoch, detail
                         );
-
-                        checkpoint_failure.get_or_insert(reason);
+                        failed_checkpoints.push((r.epoch, r.path, detail));
 
                         if exit.is_none() {
                             kill("échec du dépôt du checkpoint");
@@ -328,16 +348,52 @@ async fn execute(
     ctx.runner.clear_checkpoint_request(&job_dir).await;
     let exit = exit.expect("boucle terminée => exit défini");
 
+    // Dernière tentative séquentielle. Si une epoch plus récente a déjà été confirmée,
+    // l'ancienne est supersédée et n'a plus besoin d'être déposée.
+    failed_checkpoints.sort_by_key(|(epoch, _, _)| *epoch);
+    let mut checkpoint_failure: Option<String> = None;
+    for (epoch, rel, original_error) in failed_checkpoints {
+        if epoch <= last_epoch.load(Ordering::SeqCst) {
+            continue;
+        }
+
+        match save_checkpoint::replicate(
+            ctx,
+            jref,
+            &job_dir,
+            epoch,
+            &rel,
+            &local_ckpts,
+            last_epoch,
+            rec.clone(),
+        )
+        .await
+        {
+            Ok(()) => {
+                info!("checkpoint epoch {epoch} confirmé lors de la dernière tentative");
+            }
+            Err(retry_error) => {
+                checkpoint_failure.get_or_insert_with(|| {
+                    format!(
+                        "dépôt du checkpoint impossible (epoch {epoch}): première erreur: {original_error}; dernière tentative: {retry_error:#}"
+                    )
+                });
+            }
+        }
+    }
+
+    // Un échec de réplication doit prévaloir sur FENCED/STOPPED : sinon le nettoyage
+    // supprimerait le seul exemplaire local du checkpoint non répliqué.
+    if let Some(reason) = checkpoint_failure {
+        let mut outcome = JobOutcome::failed(reason);
+        outcome.log_tail = exit.log_tail;
+        return Ok(outcome);
+    }
     if fenced {
         return Ok(JobOutcome::new(
             "fenced",
             "lease expiré / token obsolète, processus arrêté",
         ));
-    }
-    if let Some(reason) = checkpoint_failure {
-        let mut outcome = JobOutcome::failed(reason);
-        outcome.log_tail = exit.log_tail;
-        return Ok(outcome);
     }
     if exit.success {
         if let Some((accuracy, result)) = done {

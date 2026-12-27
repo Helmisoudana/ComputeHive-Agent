@@ -120,14 +120,18 @@ impl AppContext {
     }
 
     /// Message persisté en outbox jusqu'à l'ACK serveur.
-    pub fn durable(&self, msg: AgentMsg) {
+    pub fn durable(&self, msg: AgentMsg) -> bool {
         let env = Envelope::new(msg);
 
         if let Err(e) = self.store.outbox_push(&env) {
-            error!("outbox: {e:#}");
+            // Ne jamais envoyer un message durable qui n'est pas persisté :
+            // il serait perdu si le stream gRPC se coupait avant son ACK.
+            error!("outbox: impossible de persister le message durable : {e:#}");
+            return false;
         }
 
         self.try_send(env);
+        true
     }
 
     /// Message éphémère.

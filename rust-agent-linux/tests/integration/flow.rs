@@ -65,6 +65,11 @@ async fn http(blobs: Blobs) -> String {
                 }
                 let (status, out) = if !head.contains("authorization: bearer test-token") {
                     ("401 Unauthorized", vec![])
+                } else if method == "get" && path.ends_with("/attempts/0/epochs/0") {
+                    // La clé invalide doit être rejetée par le contrôleur après authentification.
+                    ("400 Bad Request", vec![])
+                } else if method == "put" && path.contains("/job-fail/") {
+                    ("404 Not Found", vec![])
                 } else if method == "put" {
                     assert!(head.contains(&format!("x-checkpoint-sha256: {}", sha(&body))));
                     blobs.lock().unwrap().insert(path, body);
@@ -95,7 +100,10 @@ fn command(id: &str, payload: SP) -> pb::ServerCommand {
 }
 
 /// Lance `launch` et attend `Finished`, en acquittant comme le vrai serveur.
-async fn run(launch: pb::LaunchJob, blobs: Blobs) -> (Vec<pb::AgentMessage>, pb::Finished) {
+async fn run(
+    launch: pb::LaunchJob,
+    blobs: Blobs,
+) -> (Vec<pb::AgentMessage>, pb::Finished, tempfile::TempDir) {
     std::env::set_var("AGENT_SIMULATE", "1");
     let tmp = tempfile::tempdir().unwrap();
     let storage = http(blobs).await;
@@ -116,6 +124,7 @@ async fn run(launch: pb::LaunchJob, blobs: Blobs) -> (Vec<pb::AgentMessage>, pb:
     .await;
     let mut cfg = fakes::test_config(tmp.path(), &format!("http://{addr}"));
     cfg.storage_url = storage;
+    cfg.validate_storage = true;
     let store_cfg = cfg.clone();
     let agent = tokio::spawn(agent_runtime::run(cfg));
     let finished = tokio::time::timeout(Duration::from_secs(30), async {
@@ -147,7 +156,7 @@ async fn run(launch: pb::LaunchJob, blobs: Blobs) -> (Vec<pb::AgentMessage>, pb:
         "les Ack doivent vider l'outbox"
     );
     let messages = received.lock().unwrap().clone();
-    (messages, finished)
+    (messages, finished, tmp)
 }
 
 fn checkpoint_epochs(messages: &[pb::AgentMessage]) -> Vec<i32> {
@@ -177,7 +186,7 @@ async fn predefined_job_runs_to_success() {
         }),
         ..Default::default()
     };
-    let (messages, finished) = run(launch, blobs.clone()).await;
+    let (messages, finished, tmp) = run(launch, blobs.clone()).await;
     assert_eq!(finished.outcome, pb::Outcome::Succeeded as i32);
     assert_eq!(finished.accuracy, 0.95);
     assert_eq!(finished.last_checkpoint_epoch, 8);
@@ -186,6 +195,12 @@ async fn predefined_job_runs_to_success() {
         .lock()
         .unwrap()
         .contains_key("/api/checkpoints/job-1/attempts/1/epochs/8"));
+    assert!(
+        tmp.path()
+            .join("agent-data/work/job-1/1/checkpoints/epoch_8.pth")
+            .exists(),
+        "le modèle final doit rester disponible localement"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -210,7 +225,7 @@ async fn resumes_from_server_checkpoint() {
         resume_checkpoint_sha256: sha(&checkpoint),
         ..Default::default()
     };
-    let (messages, finished) = run(launch, blobs).await;
+    let (messages, finished, _tmp) = run(launch, blobs).await;
     assert_eq!(finished.outcome, pb::Outcome::Succeeded as i32);
     assert_eq!(checkpoint_epochs(&messages), vec![3, 4]);
 }
@@ -255,7 +270,7 @@ async fn user_job_downloads_code_and_dataset() {
             .unwrap()
             .insert(format!("/api/files/{}", sha(&bytes)), bytes);
     }
-    let (_, finished) = run(launch, blobs).await;
+    let (_, finished, _tmp) = run(launch, blobs).await;
     assert_eq!(
         finished.outcome,
         pb::Outcome::Succeeded as i32,
@@ -263,4 +278,36 @@ async fn user_job_downloads_code_and_dataset() {
         finished.error
     );
     assert_eq!(finished.accuracy, 0.5);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpoint_upload_404_fails_job_instead_of_reporting_success() {
+    let blobs = Blobs::default();
+    let launch = pb::LaunchJob {
+        job_id: "job-fail".into(),
+        attempt_id: 1,
+        job_type: "MNIST_TRAIN".into(),
+        params: Some(pb::JobParams {
+            epochs: 3,
+            learning_rate: 0.01,
+            batch_size: 32,
+        }),
+        ..Default::default()
+    };
+
+    let (_, finished, tmp) = run(launch, blobs).await;
+    assert_eq!(finished.outcome, pb::Outcome::Failed as i32);
+    assert!(
+        finished.error.contains("dépôt du checkpoint impossible"),
+        "erreur inattendue : {}",
+        finished.error
+    );
+    let local_checkpoint = tmp
+        .path()
+        .join("agent-data/work/job-fail/1/checkpoints/epoch_1.pth");
+    assert!(
+        local_checkpoint.exists(),
+        "le checkpoint local doit être conservé après un HTTP 404"
+    );
 }

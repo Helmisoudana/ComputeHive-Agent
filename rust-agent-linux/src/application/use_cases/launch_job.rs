@@ -49,12 +49,39 @@ pub async fn execute(ctx: &Arc<AppContext>, l: LaunchJob) {
 fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
     if safe_component(&l.job_id).is_err() {
         Some("bad_job_id")
+    } else if l.max_runtime_secs < 0 {
+        Some("invalid_runtime")
     } else if l.is_user_job() && safe_rel(&l.entrypoint).is_err() {
         Some("bad_entrypoint")
-    } else if l.is_user_job() && !l.files.iter().any(|f| f.role == FileRole::Code) {
-        Some("no_code")
+    } else if l.is_user_job()
+        && l.files.iter().filter(|f| f.role == FileRole::Code).count() != 1
+    {
+        Some("exactly_one_code_archive_required")
+    } else if l.is_user_job()
+        && !l.config_json.trim().is_empty()
+        && serde_json::from_str::<serde_json::Value>(&l.config_json).is_err()
+    {
+        Some("invalid_config_json")
+    } else if l.is_user_job()
+        && l.files.iter().any(|f| {
+            safe_component(&f.key).is_err()
+                || f.sha256.len() != 64
+                || !f.sha256.chars().all(|c| c.is_ascii_hexdigit())
+                || f.size_bytes == 0
+                || (f.role == FileRole::Dataset && safe_component(&f.name).is_err())
+        })
+    {
+        Some("invalid_job_file")
     } else if !l.is_user_job() && builtin_script(&ctx.cfg.scripts_dir, &l.job_type).is_none() {
         Some("unknown_job_type")
+    } else if !l.is_user_job() && l.total_epochs <= 0 {
+        Some("invalid_epochs")
+    } else if !l.is_user_job()
+        && (!l.learning_rate.is_finite() || l.learning_rate <= 0.0)
+    {
+        Some("invalid_learning_rate")
+    } else if !l.is_user_job() && l.batch_size <= 0 {
+        Some("invalid_batch_size")
     } else if ctx.monitor.free_disk_bytes(&ctx.cfg.data_dir)
         < ctx.cfg.min_free_gb.saturating_mul(1_000_000_000)
     {

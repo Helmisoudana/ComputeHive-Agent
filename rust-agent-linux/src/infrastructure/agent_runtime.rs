@@ -17,6 +17,7 @@ use crate::infrastructure::storage::artifact_cache::FsArtifacts;
 use crate::infrastructure::storage::filesystem::FsWorkspace;
 use crate::infrastructure::storage::http_storage::HttpStorage;
 use crate::infrastructure::storage::sqlite_repository::SqliteStore;
+use crate::infrastructure::security::credentials::validate_secret;
 use crate::infrastructure::tray;
 
 use anyhow::{bail, Result};
@@ -80,14 +81,19 @@ async fn shutdown_signal() {
 }
 
 pub async fn run(cfg: Config) -> Result<()> {
-    if cfg.ticket_secret.trim().is_empty() {
+    if !validate_secret(&cfg.ticket_secret) {
         bail!("AGENT_TICKET_SECRET ne doit pas être vide");
     }
 
     if cfg.ticket_secret == "change-me" {
         warn!(
-            "AGENT_TICKET_SECRET utilise la valeur par défaut : \
-             change-me. À changer en production."
+            "AGENT_TICKET_SECRET utilise la valeur par défaut : change-me ; à remplacer si le P2P authentifié est activé"
+        );
+    }
+
+    if cfg.p2p_advertise_host == "127.0.0.1" || cfg.p2p_advertise_host == "localhost" {
+        warn!(
+            "AGENT_P2P_HOST annonce une adresse loopback ; les autres agents ne pourront pas joindre ce worker à distance"
         );
     }
 
@@ -101,6 +107,19 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let info = monitor.info().await;
 
+    let storage = Arc::new(HttpStorage::new(
+        cfg.storage_base(),
+        cfg.agents_token.clone(),
+        cfg.clone(),
+        store.clone(),
+    )?);
+
+    if cfg.validate_storage {
+        info!("vérification de l'API stockage : {}", cfg.storage_base());
+        storage.validate_endpoint().await?;
+        info!("API stockage et authentification validées");
+    }
+
     let p2p = Arc::new(P2p::new(cfg.clone(), store.clone()));
 
     let ports = Ports {
@@ -108,12 +127,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 
         monitor,
 
-        storage: Arc::new(HttpStorage::new(
-            cfg.storage_base(),
-            cfg.agents_token.clone(),
-            cfg.clone(),
-            store.clone(),
-        )?),
+        storage,
 
         runner: Arc::new(PythonRunner::new(cfg.python.clone())),
 

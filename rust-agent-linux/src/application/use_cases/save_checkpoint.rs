@@ -57,13 +57,17 @@ pub async fn replicate(
     ctx.storage
         .upload_checkpoint(&key, &full, &sha, size)
         .await?;
-    ctx.durable(AgentMsg::CheckpointSaved {
+    if !ctx.durable(AgentMsg::CheckpointSaved {
         job: jref.clone(),
         epoch,
         storage_key: key,
         sha256: sha.clone(),
         size_bytes: size,
-    });
+    }) {
+        anyhow::bail!(
+            "checkpoint epoch {epoch} déposé sur HTTP mais impossible de persister son annonce dans l'outbox"
+        );
+    }
     last_epoch.store(epoch, Ordering::SeqCst);
     rec.epoch = epoch;
     rec.checkpoint_sha = Some(sha);

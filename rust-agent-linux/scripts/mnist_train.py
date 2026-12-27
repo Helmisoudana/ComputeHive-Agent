@@ -42,7 +42,7 @@ def simulate():
                 json.dump({"epoch": e}, f)
 
         announce(epoch, write)
-    print("DONE accuracy=0.95", flush=True)
+    print(f"DONE accuracy=0.95 result=checkpoints/epoch_{total}.pth", flush=True)
 
 
 def train():
@@ -86,7 +86,11 @@ def train():
     with torch.no_grad():
         for x, y in test_data:
             good += (model(x.to(device)).argmax(1).cpu() == y).sum().item()
-    print(f"DONE accuracy={good / len(test_data.dataset):.4f}", flush=True)
+    print(
+        f"DONE accuracy={good / len(test_data.dataset):.4f} "
+        f"result=checkpoints/epoch_{total}.pth",
+        flush=True,
+    )
 
 
 if os.environ.get("AGENT_SIMULATE") == "1":

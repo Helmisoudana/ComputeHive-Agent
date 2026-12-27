@@ -40,6 +40,19 @@ fn is_retryable_status(status: StatusCode) -> bool {
         || status == StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Classe les erreurs de stockage pour décider si une préparation peut être retentée par le scheduler.
+pub fn is_retryable_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<HttpStatusFailure>() {
+            return is_retryable_status(failure.0);
+        }
+        if let Some(network) = cause.downcast_ref::<reqwest::Error>() {
+            return network.is_timeout() || network.is_connect();
+        }
+    }
+    false
+}
+
 pub struct HttpStorage {
     base: String,
     token: String,
@@ -75,6 +88,38 @@ impl HttpStorage {
         } else {
             request.bearer_auth(&self.token)
         }
+    }
+
+    /// Vérifie que l'URL pointe vers l'API Checkpoint du serveur et que le Bearer est accepté.
+    ///
+    /// La clé volontairement invalide doit être rejetée par CheckpointKey (HTTP 400).
+    /// HTTP 404 indique généralement que l'URL pointe vers app-main au lieu d'app-scheduling.
+    pub async fn validate_endpoint(&self) -> Result<()> {
+        let url = format!(
+            "{}/api/checkpoints/__agent_preflight__/attempts/0/epochs/0",
+            self.base
+        );
+        let response = self
+            .auth(self.client.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("API stockage inaccessible : {url}"))?;
+        let status = response.status();
+
+        if status == StatusCode::BAD_REQUEST {
+            return Ok(());
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            bail!(
+                "authentification stockage refusée (HTTP {status}) : vérifier COMPUTEHIVE_AGENTS_TOKEN"
+            );
+        }
+        if status == StatusCode::NOT_FOUND {
+            bail!(
+                "route Checkpoint absente (HTTP 404) sur {url} : en Docker Compose, utiliser app-scheduling:8081 ; en modulith, utiliser le port 8080"
+            );
+        }
+        bail!("prévalidation de l'API stockage échouée : HTTP {status} sur {url}")
     }
 
     /// `<job>/attempts/<n>/epochs/<n>` : rien d'autre ne doit entrer dans l'URL.
@@ -321,5 +366,16 @@ mod tests {
         assert!(!is_retryable_status(StatusCode::FORBIDDEN));
         assert!(!is_retryable_status(StatusCode::NOT_FOUND));
         assert!(!is_retryable_status(StatusCode::CONFLICT));
+    }
+
+    #[test]
+    fn classifies_permanent_and_transient_storage_errors() {
+        let transient: anyhow::Error =
+            HttpStatusFailure(StatusCode::SERVICE_UNAVAILABLE).into();
+        let permanent: anyhow::Error =
+            HttpStatusFailure(StatusCode::NOT_FOUND).into();
+        assert!(is_retryable_error(&transient));
+        assert!(!is_retryable_error(&permanent));
+        assert!(!is_retryable_error(&anyhow!("fichier local introuvable")));
     }
 }
