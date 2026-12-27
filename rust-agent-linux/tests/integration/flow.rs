@@ -280,7 +280,6 @@ async fn user_job_downloads_code_and_dataset() {
     assert_eq!(finished.accuracy, 0.5);
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpoint_upload_404_fails_job_instead_of_reporting_success() {
     let blobs = Blobs::default();

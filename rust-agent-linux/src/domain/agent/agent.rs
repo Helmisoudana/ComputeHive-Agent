@@ -64,6 +64,7 @@ pub enum ServerMsg {
     Registered {
         heartbeat_interval_ms: i64,
         lease_ms: i64,
+        storage_url: String,
     },
     Launch(LaunchJob),
     Stop(StopJob),

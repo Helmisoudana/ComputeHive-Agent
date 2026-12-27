@@ -53,9 +53,7 @@ fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
         Some("invalid_runtime")
     } else if l.is_user_job() && safe_rel(&l.entrypoint).is_err() {
         Some("bad_entrypoint")
-    } else if l.is_user_job()
-        && l.files.iter().filter(|f| f.role == FileRole::Code).count() != 1
-    {
+    } else if l.is_user_job() && l.files.iter().filter(|f| f.role == FileRole::Code).count() != 1 {
         Some("exactly_one_code_archive_required")
     } else if l.is_user_job()
         && !l.config_json.trim().is_empty()
@@ -76,9 +74,7 @@ fn validate(ctx: &AppContext, l: &LaunchJob) -> Option<&'static str> {
         Some("unknown_job_type")
     } else if !l.is_user_job() && l.total_epochs <= 0 {
         Some("invalid_epochs")
-    } else if !l.is_user_job()
-        && (!l.learning_rate.is_finite() || l.learning_rate <= 0.0)
-    {
+    } else if !l.is_user_job() && (!l.learning_rate.is_finite() || l.learning_rate <= 0.0) {
         Some("invalid_learning_rate")
     } else if !l.is_user_job() && l.batch_size <= 0 {
         Some("invalid_batch_size")

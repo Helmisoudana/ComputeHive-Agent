@@ -13,11 +13,11 @@ use crate::infrastructure::grpc::grpc_client::GrpcServer;
 use crate::infrastructure::monitoring::cpu_monitor::SysMonitor;
 use crate::infrastructure::p2p::transfer::P2p;
 use crate::infrastructure::process::python_runner::PythonRunner;
+use crate::infrastructure::security::credentials::validate_secret;
 use crate::infrastructure::storage::artifact_cache::FsArtifacts;
 use crate::infrastructure::storage::filesystem::FsWorkspace;
 use crate::infrastructure::storage::http_storage::HttpStorage;
 use crate::infrastructure::storage::sqlite_repository::SqliteStore;
-use crate::infrastructure::security::credentials::validate_secret;
 use crate::infrastructure::tray;
 
 use anyhow::{bail, Result};
@@ -115,9 +115,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     )?);
 
     if cfg.validate_storage {
-        info!("vérification de l'API stockage : {}", cfg.storage_base());
-        storage.validate_endpoint().await?;
-        info!("API stockage et authentification validées");
+        info!("la validation de l'API stockage sera faite après Register, une fois l'URL annoncée par le serveur appliquée");
     }
 
     let p2p = Arc::new(P2p::new(cfg.clone(), store.clone()));

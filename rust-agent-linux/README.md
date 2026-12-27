@@ -64,7 +64,7 @@ cargo run -- publish ./mon-artefact.zip --kind dataset
 ### Job prédéfini MNIST
 
 Le serveur envoie `job_type=MNIST_TRAIN` et les paramètres `epochs`, `learning_rate` et
-`batch_size`. `scripts/mnist_train.py` émet :
+`batch_size`. `scripts/mnist_train.py` (fourni dans cette archive) émet :
 
 - `PROGRESS epoch=... total=... loss=...`
 - `CHECKPOINT epoch=... path=...`
@@ -113,3 +113,21 @@ n'est inventé par cet agent.
 
 `agent-data/` contient l'identité, la base SQLite, l'outbox, le cache et les workspaces. Ne pas
 supprimer ce dossier pendant une exécution ou avant d'avoir récupéré les données locales utiles.
+
+## Dépendances Python par job
+
+Pour un job personnalisé, placez `requirements.txt` à la racine de l'archive CODE ou dans `code/` (à côté du code). L'agent crée alors `work/<job>/<attempt>/.venv`, installe les paquets avec `pip`, puis exécute le script avec le Python de cet environnement. Pour les jobs prédéfinis, un `requirements.txt` placé à côté du script dans `AGENT_SCRIPTS_DIR` est également pris en charge.
+
+Le venv est supprimé à la fin de chaque tentative, y compris si l'installation échoue, si le job est arrêté ou si Python échoue. Les checkpoints, logs et fichiers de résultat ne sont pas supprimés par ce nettoyage ciblé. Sans `requirements.txt`, l'agent utilise `AGENT_PYTHON` comme avant. L'installation pip est limitée à 30 minutes.
+
+Exemple d'archive CODE :
+
+```text
+code.zip
+├── requirements.txt
+├── train.py
+└── src/
+    └── model.py
+```
+
+Le worker doit disposer d'un Python compatible et du module `venv` (sur openSUSE, vérifier que le paquet fournissant `venv` pour cette version de Python est installé). Le fichier `scripts/requirements.txt` fourni installe PyTorch et torchvision pour MNIST ; pour une machine GPU, adapter les versions et l'index PyTorch au pilote/runtime CUDA installés. Le worker doit avoir accès à l'index pip configuré.

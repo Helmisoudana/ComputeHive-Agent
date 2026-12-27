@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use reqwest::{header, Body, Client, RequestBuilder, StatusCode};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
@@ -54,7 +54,7 @@ pub fn is_retryable_error(error: &anyhow::Error) -> bool {
 }
 
 pub struct HttpStorage {
-    base: String,
+    base: RwLock<String>,
     token: String,
     client: Client,
     cfg: Config,
@@ -62,6 +62,10 @@ pub struct HttpStorage {
 }
 
 impl HttpStorage {
+    fn base_url(&self) -> String {
+        self.base.read().unwrap().clone()
+    }
+
     pub fn new(
         base: String,
         token: String,
@@ -74,7 +78,7 @@ impl HttpStorage {
             .build()?;
 
         Ok(Self {
-            base,
+            base: RwLock::new(base.trim().trim_end_matches('/').to_string()),
             token: token.trim().to_string(),
             client,
             cfg,
@@ -97,7 +101,7 @@ impl HttpStorage {
     pub async fn validate_endpoint(&self) -> Result<()> {
         let url = format!(
             "{}/api/checkpoints/__agent_preflight__/attempts/0/epochs/0",
-            self.base
+            self.base_url()
         );
         let response = self
             .auth(self.client.get(&url))
@@ -132,7 +136,7 @@ impl HttpStorage {
                     && a.parse::<u64>().is_ok()
                     && e.parse::<u32>().is_ok() =>
             {
-                Ok(format!("{}/api/checkpoints/{key}", self.base))
+                Ok(format!("{}/api/checkpoints/{key}", self.base_url()))
             }
             _ => bail!("clé de checkpoint invalide : {key}"),
         }
@@ -280,6 +284,19 @@ impl HttpStorage {
 
 #[async_trait]
 impl StoragePort for HttpStorage {
+    async fn validate_endpoint(&self) -> Result<()> {
+        HttpStorage::validate_endpoint(self).await
+    }
+
+    fn set_base_url(&self, url: &str) -> Result<()> {
+        let parsed = reqwest::Url::parse(url).context("URL storage invalide")?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            bail!("URL storage doit être une URL HTTP(S) absolue");
+        }
+        *self.base.write().unwrap() = url.trim().trim_end_matches('/').to_string();
+        Ok(())
+    }
+
     async fn upload_checkpoint(&self, key: &str, path: &Path, sha: &str, size: u64) -> Result<()> {
         let url = self.checkpoint_url(key)?;
         let mut last = anyhow!("dépôt échoué");
@@ -338,7 +355,7 @@ impl StoragePort for HttpStorage {
     async fn fetch_file(&self, file: &JobFile, job_id: &str) -> Result<PathBuf> {
         safe_component(&file.key)?;
 
-        let url = format!("{}/api/files/{}", self.base, file.key);
+        let url = format!("{}/api/files/{}", self.base_url(), file.key);
 
         self.download(&url, &file.sha256, Some(file.size_bytes), "file", job_id)
             .await
@@ -370,10 +387,8 @@ mod tests {
 
     #[test]
     fn classifies_permanent_and_transient_storage_errors() {
-        let transient: anyhow::Error =
-            HttpStatusFailure(StatusCode::SERVICE_UNAVAILABLE).into();
-        let permanent: anyhow::Error =
-            HttpStatusFailure(StatusCode::NOT_FOUND).into();
+        let transient: anyhow::Error = HttpStatusFailure(StatusCode::SERVICE_UNAVAILABLE).into();
+        let permanent: anyhow::Error = HttpStatusFailure(StatusCode::NOT_FOUND).into();
         assert!(is_retryable_error(&transient));
         assert!(!is_retryable_error(&permanent));
         assert!(!is_retryable_error(&anyhow!("fichier local introuvable")));

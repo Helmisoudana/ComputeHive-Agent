@@ -220,8 +220,8 @@ pub fn from_pb(message: pb::ServerCommand) -> Option<ServerMsg> {
         // -------------------------------------------------
         P::Registered(registered) => ServerMsg::Registered {
             heartbeat_interval_ms: i64::from(registered.heartbeat_interval_seconds) * 1000,
-
             lease_ms: i64::from(registered.lease_ttl_seconds) * 1000,
+            storage_url: registered.storage_url,
         },
 
         // -------------------------------------------------

@@ -56,6 +56,7 @@ pub fn registered(heartbeat_seconds: i32, lease_seconds: i32) -> pb::ServerComma
             machine_id: "test-machine".into(),
             heartbeat_interval_seconds: heartbeat_seconds,
             lease_ttl_seconds: lease_seconds,
+            storage_url: String::new(),
         })),
     }
 }

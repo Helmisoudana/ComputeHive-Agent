@@ -87,7 +87,11 @@ pub async fn run_job(ctx: Arc<AppContext>, l: LaunchJob, mut ctl: mpsc::Receiver
 
     // Un job en échec garde son répertoire pour diagnostic ; les autres ne sont nettoyés
     // qu'une fois le message Finished réellement écrit dans l'outbox.
-    let keep_result = outcome.status == "completed" && outcome.message.starts_with("result:");
+    // Conserver le workspace si un résultat explicite OU un checkpoint final a été produit.
+    // MNIST et certains scripts prédéfinis annoncent DONE sans `result=...` :
+    // leur dernier checkpoint reste néanmoins le modèle final récupérable localement.
+    let keep_result = outcome.status == "completed"
+        && (outcome.message.starts_with("result:") || outcome.last_checkpoint_epoch > 0);
     if finished_persisted && outcome.status != "failed" && !keep_result {
         ctx.workspace.remove_job_dir(&l.job_id, l.attempt_id).await;
     } else if !finished_persisted {
@@ -105,7 +109,17 @@ async fn prepare(ctx: &Arc<AppContext>, l: &LaunchJob, job_dir: &Path) -> Result
     } else {
         let script = launch_job::builtin_script(&ctx.cfg.scripts_dir, &l.job_type)
             .with_context(|| format!("aucun script pour {}", l.job_type))?;
-        ctx.workspace.install_script(&script, job_dir).await?
+        let installed = ctx.workspace.install_script(&script, job_dir).await?;
+        // Les scripts prédéfinis peuvent embarquer un requirements.txt à côté du script.
+        if let Some(parent) = script.parent() {
+            let source_requirements = parent.join("requirements.txt");
+            if source_requirements.is_file() {
+                tokio::fs::copy(source_requirements, job_dir.join("requirements.txt"))
+                    .await
+                    .context("copie du requirements.txt prédéfini")?;
+            }
+        }
+        installed
     };
     if let Some(r) = &l.resume {
         resume_job::install(ctx, l, r, job_dir).await?;
@@ -125,6 +139,15 @@ async fn execute(
         .workspace
         .create_job_dir(&l.job_id, l.attempt_id)
         .await?;
+    // Drop garanti sur tous les retours (échec pip, stop, timeout, erreur Python).
+    struct VenvCleanup(PathBuf);
+    impl Drop for VenvCleanup {
+        fn drop(&mut self) {
+            crate::infrastructure::process::python_env::cleanup(&self.0);
+        }
+    }
+    let _venv_cleanup = VenvCleanup(job_dir.clone());
+
     let mut rec = JobRecord {
         job_id: l.job_id.clone(),
         attempt_id: l.attempt_id,
@@ -168,8 +191,25 @@ async fn execute(
         }
     }
 
+    // ---- environnement Python isolé (installation des requirements avant l'entraînement)
+    let python = {
+        let setup = crate::infrastructure::process::python_env::prepare(&job_dir, &ctx.cfg.python);
+        tokio::pin!(setup);
+        loop {
+            tokio::select! {
+                result = &mut setup => break result.context("préparation des dépendances Python")?,
+                command = ctl.recv() => match command {
+                    Some(JobCtl::Stop { reason, .. }) => return Ok(JobOutcome::new(stop_status(&reason), reason)),
+                    Some(JobCtl::Fence) | None => return Ok(JobOutcome::new("fenced", "lease expiré pendant l'installation des dépendances")),
+                    Some(JobCtl::Checkpoint) => {}
+                }
+            }
+        }
+    };
+
     // ---- lancement du processus
     let spec = ProcessSpec {
+        python,
         work_dir: job_dir.clone(),
         entrypoint,
         arguments: l.arguments.clone(),

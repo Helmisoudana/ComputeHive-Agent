@@ -8,7 +8,21 @@ pub async fn execute(ctx: &Arc<AppContext>, message: ServerMsg) {
         ServerMsg::Registered {
             heartbeat_interval_ms,
             lease_ms,
+            storage_url,
         } => {
+            // AGENT_STORAGE_URL explicite reste prioritaire ; sinon on applique l'URL fournie par le serveur.
+            if ctx.cfg.storage_url.trim().is_empty() && !storage_url.trim().is_empty() {
+                if let Err(e) = ctx.storage.set_base_url(&storage_url) {
+                    tracing::error!("URL storage fournie par le serveur invalide: {e:#}");
+                    return;
+                }
+            }
+            if ctx.cfg.validate_storage {
+                match ctx.storage.validate_endpoint().await {
+                    Ok(()) => tracing::info!("API stockage et authentification validées"),
+                    Err(e) => tracing::warn!("prévalidation stockage échouée (les opérations de stockage pourront être retentées) : {e:#}"),
+                }
+            }
             register_agent::on_registered(ctx, heartbeat_interval_ms, lease_ms);
         }
 

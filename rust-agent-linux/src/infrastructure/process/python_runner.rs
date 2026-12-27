@@ -17,19 +17,21 @@ use tracing::debug;
 pub const TRIGGER_FILE: &str = "TRIGGER_CHECKPOINT";
 
 pub struct PythonRunner {
-    python: String,
+    _default_python: String,
 }
 
 impl PythonRunner {
     pub fn new(python: String) -> Self {
-        Self { python }
+        Self {
+            _default_python: python,
+        }
     }
 }
 
 #[async_trait]
 impl ProcessRunnerPort for PythonRunner {
     async fn spawn(&self, spec: &ProcessSpec) -> Result<RunningProcess> {
-        let mut cmd = Command::new(&self.python);
+        let mut cmd = Command::new(&spec.python);
         cmd.arg(&spec.entrypoint)
             .args(&spec.arguments)
             .arg("--config")
@@ -58,7 +60,7 @@ impl ProcessRunnerPort for PythonRunner {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("lancement de {}", self.python))?;
+            .with_context(|| format!("lancement de {}", spec.python.display()))?;
         let pid = child.id();
         let stdout = child.stdout.take().context("stdout")?;
         let stderr = child.stderr.take().context("stderr")?;

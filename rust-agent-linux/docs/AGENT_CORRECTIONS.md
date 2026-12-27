@@ -26,3 +26,12 @@
 - `scripts/mnist_train.py` compilé avec `py_compile` : syntaxe Python valide.
 - Archive de livraison : `.env` exclu, sources/tests/contrat inclus.
 - **Non exécuté** : `cargo fmt`, `cargo check`, `cargo test` et tests d'intégration Rust, car `cargo`, `rustc` et `rustfmt` ne sont pas installés dans l'environnement de préparation. Il faudra les exécuter sur openSUSE avant déploiement.
+
+
+### Mode de simulation des tests
+
+Quand `AGENT_SIMULATE=1`, le script MNIST exécute un entraînement factice et n'importe
+pas PyTorch/torchvision. L'agent ignore donc `requirements.txt` dans ce mode afin
+que les tests d'intégration ne téléchargent pas les dépendances GPU/CPU volumineuses.
+En mode normal (variable absente ou différente de `1`), les requirements sont
+installés dans le venv propre au job, puis `.venv` est supprimé à la fin.
