@@ -1,3 +1,5 @@
+// src/infrastructure/storage/http_storage.rs
+
 //! Adaptateur StoragePort : API HTTP du serveur, avec le même jeton Bearer que le gRPC.
 use super::artifact_cache::{sha256_file, valid_sha};
 use super::filesystem::set_readonly;
@@ -18,6 +20,26 @@ use tracing::warn;
 
 const ATTEMPTS: u32 = 5;
 
+/// Erreur HTTP permettant de distinguer les réponses définitives
+/// des réponses temporaires.
+#[derive(Debug)]
+struct HttpStatusFailure(StatusCode);
+
+impl std::fmt::Display for HttpStatusFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatusFailure {}
+
+/// Statuts HTTP qui justifient une nouvelle tentative.
+fn is_retryable_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+}
+
 pub struct HttpStorage {
     base: String,
     token: String,
@@ -37,6 +59,7 @@ impl HttpStorage {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
             .build()?;
+
         Ok(Self {
             base,
             token: token.trim().to_string(),
@@ -57,6 +80,7 @@ impl HttpStorage {
     /// `<job>/attempts/<n>/epochs/<n>` : rien d'autre ne doit entrer dans l'URL.
     fn checkpoint_url(&self, key: &str) -> Result<String> {
         let parts: Vec<&str> = key.split('/').collect();
+
         match parts.as_slice() {
             [job, "attempts", a, "epochs", e]
                 if safe_component(job).is_ok()
@@ -69,7 +93,8 @@ impl HttpStorage {
         }
     }
 
-    /// Télécharge dans le cache (nommé par le sha256), en reprenant un `.part` interrompu.
+    /// Télécharge dans le cache (nommé par le sha256),
+    /// en reprenant un `.part` interrompu.
     async fn download(
         &self,
         url: &str,
@@ -81,35 +106,49 @@ impl HttpStorage {
         if !valid_sha(sha) {
             bail!("sha256 invalide");
         }
+
         if let Some(path) = self.store.artifact_path(sha)? {
             if sha256_file(&path).await?.eq_ignore_ascii_case(sha) {
                 let _ = self.store.artifact_touch(sha);
                 return Ok(path);
             }
         }
+
         if let Some(size) = size {
             let max = self.cfg.cache_quota_gb.saturating_mul(1_000_000_000);
             self.store.evict(size, max)?;
+
             if self.store.artifacts_total_size()?.saturating_add(size) > max {
                 bail!("quota du cache dépassé");
             }
         }
+
         let dir = self.cfg.cache_dir().join(sha);
         tokio::fs::create_dir_all(&dir).await?;
+
         let part = dir.join("data.part");
         let mut last = anyhow!("téléchargement échoué");
+
         for attempt in 0..ATTEMPTS {
             match self.try_download(url, &part, size).await {
                 Ok(()) => {
                     if !sha256_file(&part).await?.eq_ignore_ascii_case(sha) {
                         let _ = tokio::fs::remove_file(&part).await;
                         last = anyhow!("sha256 différent (fichier corrompu)");
+
+                        if attempt + 1 < ATTEMPTS {
+                            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                        }
+
                         continue;
                     }
+
                     let data = dir.join("data");
                     let _ = tokio::fs::remove_file(&data).await;
+
                     tokio::fs::rename(&part, &data).await?;
                     set_readonly(&data);
+
                     self.store.artifact_register(&ArtifactRow {
                         sha256: sha.to_string(),
                         kind: kind.to_string(),
@@ -118,15 +157,32 @@ impl HttpStorage {
                         origin: "cached".into(),
                         pinned: false,
                     })?;
+
                     return Ok(data);
                 }
+
                 Err(e) => {
                     warn!("GET {url}, essai {} : {e:#}", attempt + 1);
+
+                    let retryable = e
+                        .downcast_ref::<HttpStatusFailure>()
+                        .map(|failure| is_retryable_status(failure.0))
+                        .unwrap_or(true);
+
                     last = e;
-                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+
+                    if !retryable {
+                        warn!("GET {url} : erreur définitive, arrêt des tentatives");
+                        break;
+                    }
+
+                    if attempt + 1 < ATTEMPTS {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    }
                 }
             }
         }
+
         Err(last)
     }
 
@@ -135,22 +191,30 @@ impl HttpStorage {
             .await
             .map(|m| m.len())
             .unwrap_or(0);
+
         if size.is_some_and(|s| s > 0 && offset == s) {
             return Ok(());
         }
+
         let mut request = self.auth(self.client.get(url));
+
         if offset > 0 {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
+
         let mut response = request.send().await?;
+
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             tokio::fs::remove_file(part).await?;
             bail!("plage refusée, on repart de zéro");
         }
+
         if !response.status().is_success() {
-            bail!("HTTP {}", response.status());
+            return Err(HttpStatusFailure(response.status()).into());
         }
+
         let append = response.status() == StatusCode::PARTIAL_CONTENT;
+
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -158,10 +222,13 @@ impl HttpStorage {
             .truncate(!append)
             .open(part)
             .await?;
+
         while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
         }
+
         file.flush().await?;
+
         Ok(())
     }
 }
@@ -171,10 +238,12 @@ impl StoragePort for HttpStorage {
     async fn upload_checkpoint(&self, key: &str, path: &Path, sha: &str, size: u64) -> Result<()> {
         let url = self.checkpoint_url(key)?;
         let mut last = anyhow!("dépôt échoué");
+
         for attempt in 0..ATTEMPTS {
             let file = tokio::fs::File::open(path)
                 .await
                 .context("checkpoint illisible")?;
+
             let sent = self
                 .auth(self.client.put(&url))
                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -183,31 +252,74 @@ impl StoragePort for HttpStorage {
                 .body(Body::wrap_stream(ReaderStream::new(file)))
                 .send()
                 .await;
+
             match sent {
-                Ok(r) if r.status().is_success() => return Ok(()),
-                // Refus définitif (jeton, clé, contenu) : inutile de réessayer.
-                Ok(r) if r.status().is_client_error() => {
-                    bail!("dépôt refusé : HTTP {}", r.status())
+                Ok(r) if r.status().is_success() => {
+                    return Ok(());
                 }
-                Ok(r) => last = anyhow!("HTTP {}", r.status()),
-                Err(e) => last = e.into(),
+
+                Ok(r) => {
+                    let status = r.status();
+
+                    if !is_retryable_status(status) {
+                        bail!("dépôt refusé : HTTP {status}");
+                    }
+
+                    last = anyhow!("HTTP {status}");
+                }
+
+                Err(e) => {
+                    last = e.into();
+                }
             }
+
             warn!("PUT {url}, essai {} : {last:#}", attempt + 1);
-            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+
+            if attempt + 1 < ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            }
         }
+
         Err(last)
     }
 
     async fn fetch_checkpoint(&self, resume: &Resume, job_id: &str) -> Result<PathBuf> {
         let url = self.checkpoint_url(&resume.key)?;
+
         self.download(&url, &resume.sha256, None, "checkpoint", job_id)
             .await
     }
 
     async fn fetch_file(&self, file: &JobFile, job_id: &str) -> Result<PathBuf> {
         safe_component(&file.key)?;
+
         let url = format!("{}/api/files/{}", self.base, file.key);
+
         self.download(&url, &file.sha256, Some(file.size_bytes), "file", job_id)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_http_statuses() {
+        assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+    }
+
+    #[test]
+    fn permanent_http_statuses() {
+        assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
+        assert!(!is_retryable_status(StatusCode::FORBIDDEN));
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+        assert!(!is_retryable_status(StatusCode::CONFLICT));
     }
 }

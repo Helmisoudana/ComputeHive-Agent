@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 struct Rep {
     ok: bool,
     epoch: i32,
+    error: Option<String>,
 }
 
 struct Exit {
@@ -177,6 +178,7 @@ async fn execute(
     let mut events_open = true;
     let mut ctl_open = true;
     let mut pending = 0usize;
+    let mut checkpoint_failure: Option<String> = None;
     let mut stop_reason: Option<String> = None;
     let mut kill_after_ckpt = false;
     let mut trigger_epoch = 0i32;
@@ -222,12 +224,35 @@ async fn execute(
                     );
                     tokio::spawn(async move {
                         let _p = sem2.acquire().await;
-                        let r = save_checkpoint::replicate(&ctx2, &jref2, &dir2, epoch, &path, &local2, &last2, rec2).await;
-                        let ok = match r {
-                            Ok(()) => true,
-                            Err(e) => { error!("dépôt du checkpoint epoch {epoch} échoué: {e:#}"); false }
+
+                        let result = save_checkpoint::replicate(
+                            &ctx2,
+                            &jref2,
+                            &dir2,
+                            epoch,
+                            &path,
+                            &local2,
+                            &last2,
+                            rec2,
+                        )
+                        .await;
+
+                        let (ok, error_message) = match result {
+                            Ok(()) => (true, None),
+                            Err(e) => {
+                                let message = format!("{e:#}");
+                                error!(
+                                    "dépôt du checkpoint epoch {epoch} échoué: {message}"
+                                );
+                                (false, Some(message))
+                            }
                         };
-                        let _ = rep_tx2.send(Rep { ok, epoch }).await;
+
+                        let _ = rep_tx2.send(Rep {
+                            ok,
+                            epoch,
+                            error: error_message,
+                        }).await;
                     });
                 }
                 Some(ProcessEvent::Done { accuracy, result }) => {
@@ -239,8 +264,27 @@ async fn execute(
             },
             rep = rep_rx.recv(), if pending > 0 => {
                 pending -= 1;
+
                 if let Some(r) = rep {
-                    if kill_after_ckpt && r.ok && r.epoch >= trigger_epoch && exit.is_none() {
+                    if !r.ok {
+                        let reason = format!(
+                            "dépôt du checkpoint impossible (epoch {}): {}",
+                            r.epoch,
+                            r.error.unwrap_or_else(|| "erreur inconnue".into())
+                        );
+
+                        checkpoint_failure.get_or_insert(reason);
+
+                        if exit.is_none() {
+                            kill("échec du dépôt du checkpoint");
+                        }
+                    }
+
+                    if kill_after_ckpt
+                        && r.ok
+                        && r.epoch >= trigger_epoch
+                        && exit.is_none()
+                    {
                         kill("checkpoint avant arrêt confirmé");
                     }
                 }
@@ -289,6 +333,11 @@ async fn execute(
             "fenced",
             "lease expiré / token obsolète, processus arrêté",
         ));
+    }
+    if let Some(reason) = checkpoint_failure {
+        let mut outcome = JobOutcome::failed(reason);
+        outcome.log_tail = exit.log_tail;
+        return Ok(outcome);
     }
     if exit.success {
         if let Some((accuracy, result)) = done {

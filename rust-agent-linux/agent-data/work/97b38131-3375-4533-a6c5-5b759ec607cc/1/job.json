@@ -1,0 +1,11 @@
+{
+  "attempt_id": 1,
+  "batch_size": 61,
+  "dataset_dir": "data",
+  "epochs": 3,
+  "gpu_indices": [],
+  "job_id": "97b38131-3375-4533-a6c5-5b759ec607cc",
+  "learning_rate": 0.001,
+  "resume": false,
+  "total_epochs": 3
+}

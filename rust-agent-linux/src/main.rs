@@ -13,6 +13,7 @@ struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 }
+
 #[derive(Subcommand)]
 enum Cmd {
     Run,
@@ -25,14 +26,22 @@ enum Cmd {
         kind: String,
     },
 }
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Charger les variables du fichier .env
+    dotenvy::dotenv().ok();
+
+    // Initialiser les logs
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    // Lire les arguments et la configuration
     let cli = Cli::parse();
+
     match cli.cmd {
         Cmd::Run => agent::run(cli.cfg).await,
         Cmd::Status => agent::status(cli.cfg).await,
