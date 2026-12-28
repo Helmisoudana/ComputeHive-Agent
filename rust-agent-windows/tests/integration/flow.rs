@@ -43,18 +43,24 @@ async fn http(blobs: Blobs) -> String {
                         break i + 4;
                     }
                 };
-                let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
-                let mut words = head.split_whitespace();
-                let method = words.next().unwrap().to_string();
-                let path = String::from_utf8_lossy(&buf[..head_end])
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .to_string();
-                let length: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "))
-                    .map_or(0, |v| v.trim().parse().unwrap());
+                // Parse les en-têtes sans supposer un espace précis après `:`.
+                // Le mock doit accepter les variantes de formatage HTTP valides.
+                let head_raw = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let head = head_raw.to_ascii_lowercase();
+                let mut words = head_raw.split_whitespace();
+                let method = words.next().unwrap_or_default().to_ascii_lowercase();
+                let path = words.next().unwrap_or_default().to_string();
+                let header_value = |name: &str| -> Option<String> {
+                    head_raw
+                        .split("\r\n")
+                        .skip(1)
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.trim().to_string())
+                };
+                let length = header_value("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
                 let mut body = buf[head_end..].to_vec();
                 while body.len() < length {
                     let n = socket.read(&mut chunk).await.unwrap();
@@ -63,12 +69,42 @@ async fn http(blobs: Blobs) -> String {
                     }
                     body.extend_from_slice(&chunk[..n]);
                 }
+                body.truncate(length.min(body.len()));
                 let (status, out) = if !head.contains("authorization: bearer test-token") {
                     ("401 Unauthorized", vec![])
-                } else if method == "put" {
-                    assert!(head.contains(&format!("x-checkpoint-sha256: {}", sha(&body))));
+                } else if method == "get" && path.ends_with("/attempts/0/epochs/0") {
+                    // La clé invalide doit être rejetée par le contrôleur après authentification.
+                    ("400 Bad Request", vec![])
+                } else if method == "put" && path.contains("/job-fail/") {
+                    ("404 Not Found", vec![])
+                } else if method == "put" && path.starts_with("/api/checkpoints/") {
+                    let expected = sha(&body);
+                    let received = header_value("x-checkpoint-sha256");
+                    assert_eq!(body.len(), length, "corps HTTP checkpoint incomplet");
+                    assert_eq!(
+                        received.as_deref(),
+                        Some(expected.as_str()),
+                        "le SHA-256 du header doit correspondre au corps HTTP"
+                    );
                     blobs.lock().unwrap().insert(path, body);
                     ("201 Created", vec![])
+                } else if method == "put" && path.starts_with("/api/files/") {
+                    let expected = path.rsplit('/').next().unwrap_or_default().to_string();
+                    let actual = sha(&body);
+                    assert_eq!(
+                        expected, actual,
+                        "le hash du résultat doit correspondre à son contenu"
+                    );
+                    let size = body.len();
+                    blobs.lock().unwrap().insert(path, body);
+                    // Même contrat que FileUploadController : FileReceipt(key, sha256, sizeBytes).
+                    let receipt = format!(
+                        r#"{{"key":"{expected}","sha256":"{expected}","sizeBytes":{size}}}"#
+                    )
+                    .into_bytes();
+                    ("201 Created", receipt)
+                } else if method == "put" {
+                    ("404 Not Found", vec![])
                 } else {
                     match blobs.lock().unwrap().get(&path) {
                         Some(data) => ("200 OK", data.clone()),
@@ -95,7 +131,10 @@ fn command(id: &str, payload: SP) -> pb::ServerCommand {
 }
 
 /// Lance `launch` et attend `Finished`, en acquittant comme le vrai serveur.
-async fn run(launch: pb::LaunchJob, blobs: Blobs) -> (Vec<pb::AgentMessage>, pb::Finished) {
+async fn run(
+    launch: pb::LaunchJob,
+    blobs: Blobs,
+) -> (Vec<pb::AgentMessage>, pb::Finished, tempfile::TempDir) {
     std::env::set_var("AGENT_SIMULATE", "1");
     let tmp = tempfile::tempdir().unwrap();
     let storage = http(blobs).await;
@@ -116,6 +155,7 @@ async fn run(launch: pb::LaunchJob, blobs: Blobs) -> (Vec<pb::AgentMessage>, pb:
     .await;
     let mut cfg = fakes::test_config(tmp.path(), &format!("http://{addr}"));
     cfg.storage_url = storage;
+    cfg.validate_storage = true;
     let store_cfg = cfg.clone();
     let agent = tokio::spawn(agent_runtime::run(cfg));
     let finished = tokio::time::timeout(Duration::from_secs(30), async {
@@ -147,7 +187,7 @@ async fn run(launch: pb::LaunchJob, blobs: Blobs) -> (Vec<pb::AgentMessage>, pb:
         "les Ack doivent vider l'outbox"
     );
     let messages = received.lock().unwrap().clone();
-    (messages, finished)
+    (messages, finished, tmp)
 }
 
 fn checkpoint_epochs(messages: &[pb::AgentMessage]) -> Vec<i32> {
@@ -177,7 +217,7 @@ async fn predefined_job_runs_to_success() {
         }),
         ..Default::default()
     };
-    let (messages, finished) = run(launch, blobs.clone()).await;
+    let (messages, finished, tmp) = run(launch, blobs.clone()).await;
     assert_eq!(finished.outcome, pb::Outcome::Succeeded as i32);
     assert_eq!(finished.accuracy, 0.95);
     assert_eq!(finished.last_checkpoint_epoch, 8);
@@ -186,6 +226,23 @@ async fn predefined_job_runs_to_success() {
         .lock()
         .unwrap()
         .contains_key("/api/checkpoints/job-1/attempts/1/epochs/8"));
+    assert!(
+        tmp.path()
+            .join("agent-data/work/job-1/1/checkpoints/epoch_8.pth")
+            .exists(),
+        "le modèle final doit rester disponible localement"
+    );
+    assert!(
+        finished.result_sha256.len() == 64,
+        "le SHA-256 du résultat final doit être transmis dans Finished"
+    );
+    assert!(
+        blobs
+            .lock()
+            .unwrap()
+            .contains_key(&format!("/api/files/{}", finished.result_sha256)),
+        "le résultat final doit être envoyé au stockage central"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -210,7 +267,7 @@ async fn resumes_from_server_checkpoint() {
         resume_checkpoint_sha256: sha(&checkpoint),
         ..Default::default()
     };
-    let (messages, finished) = run(launch, blobs).await;
+    let (messages, finished, _tmp) = run(launch, blobs).await;
     assert_eq!(finished.outcome, pb::Outcome::Succeeded as i32);
     assert_eq!(checkpoint_epochs(&messages), vec![3, 4]);
 }
@@ -255,7 +312,7 @@ async fn user_job_downloads_code_and_dataset() {
             .unwrap()
             .insert(format!("/api/files/{}", sha(&bytes)), bytes);
     }
-    let (_, finished) = run(launch, blobs).await;
+    let (_, finished, _tmp) = run(launch, blobs).await;
     assert_eq!(
         finished.outcome,
         pb::Outcome::Succeeded as i32,
@@ -263,4 +320,35 @@ async fn user_job_downloads_code_and_dataset() {
         finished.error
     );
     assert_eq!(finished.accuracy, 0.5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpoint_upload_404_fails_job_instead_of_reporting_success() {
+    let blobs = Blobs::default();
+    let launch = pb::LaunchJob {
+        job_id: "job-fail".into(),
+        attempt_id: 1,
+        job_type: "MNIST_TRAIN".into(),
+        params: Some(pb::JobParams {
+            epochs: 3,
+            learning_rate: 0.01,
+            batch_size: 32,
+        }),
+        ..Default::default()
+    };
+
+    let (_, finished, tmp) = run(launch, blobs).await;
+    assert_eq!(finished.outcome, pb::Outcome::Failed as i32);
+    assert!(
+        finished.error.contains("dépôt du checkpoint impossible"),
+        "erreur inattendue : {}",
+        finished.error
+    );
+    let local_checkpoint = tmp
+        .path()
+        .join("agent-data/work/job-fail/1/checkpoints/epoch_1.pth");
+    assert!(
+        local_checkpoint.exists(),
+        "le checkpoint local doit être conservé après un HTTP 404"
+    );
 }

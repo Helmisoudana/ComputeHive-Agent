@@ -1,11 +1,16 @@
+// Linux : ksni (D-Bus). Windows : zone de notification. Même état, mêmes entrées de menu.
+#[cfg(target_os = "linux")]
 pub mod tray_manager;
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
+pub mod tray_manager;
+pub mod tray_menu;
 pub mod tray_state;
 
 use crate::application::context::AppContext;
-use crate::infrastructure::tray::{tray_manager::ComputeHiveTray, tray_state::TrayState};
+use crate::infrastructure::tray::{tray_manager::TrayHandle, tray_state::TrayState};
 
 use anyhow::Result;
-use ksni::TrayMethods;
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info};
@@ -19,15 +24,7 @@ pub async fn run(ctx: Arc<AppContext>) -> Result<()> {
         ..Default::default()
     };
 
-    let tray = ComputeHiveTray {
-        state: initial_state,
-    };
-
-    // Démarrage du service System Tray KDE.
-    let handle = tray
-        .spawn()
-        .await
-        .map_err(|e| anyhow::anyhow!("Impossible de démarrer la System Tray: {e}"))?;
+    let handle = TrayHandle::start(initial_state).await?;
 
     info!("ComputeHive System Tray démarrée");
 
@@ -56,13 +53,7 @@ pub async fn run(ctx: Arc<AppContext>) -> Result<()> {
         };
 
         // Mise à jour de l'icône et du menu.
-        if handle
-            .update(|tray| {
-                tray.state = state;
-            })
-            .await
-            .is_none()
-        {
+        if !handle.update(state).await {
             error!("Le service System Tray a été arrêté");
             break;
         }

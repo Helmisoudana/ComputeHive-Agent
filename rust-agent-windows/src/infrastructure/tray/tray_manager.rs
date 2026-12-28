@@ -1,6 +1,24 @@
-use crate::infrastructure::tray::tray_state::TrayState;
+use crate::infrastructure::tray::{tray_menu, tray_state::TrayState};
 
-use ksni::{menu::StandardItem, MenuItem, Tray};
+use anyhow::{anyhow, Result};
+use ksni::{menu::StandardItem, MenuItem, Tray, TrayMethods};
+
+pub struct TrayHandle(ksni::Handle<ComputeHiveTray>);
+
+impl TrayHandle {
+    pub async fn start(state: TrayState) -> Result<Self> {
+        let handle = ComputeHiveTray { state }
+            .spawn()
+            .await
+            .map_err(|e| anyhow!("Impossible de démarrer la System Tray: {e}"))?;
+        Ok(Self(handle))
+    }
+
+    /// `false` : le service s'est arrêté.
+    pub async fn update(&self, state: TrayState) -> bool {
+        self.0.update(|tray| tray.state = state).await.is_some()
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct ComputeHiveTray {
@@ -27,52 +45,15 @@ impl Tray for ComputeHiveTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let state = &self.state;
-
-        let mut items = Vec::new();
-
-        items.push(MenuItem::Standard(StandardItem {
-            label: format!("ComputeHive: {}", state.connection_label()),
-            enabled: false,
-            ..Default::default()
-        }));
-
-        items.push(MenuItem::Standard(StandardItem {
-            label: format!("CPU: {:.1}%", state.cpu_usage),
-            enabled: false,
-            ..Default::default()
-        }));
-
-        items.push(MenuItem::Standard(StandardItem {
-            label: format!("RAM: {} / {} MB", state.ram_used_mb(), state.ram_total_mb()),
-            enabled: false,
-            ..Default::default()
-        }));
-
-        let gpu_label = if state.gpu_available {
-            format!("GPU: {:.1}%", state.gpu_usage)
-        } else {
-            "GPU: Not available".into()
-        };
-
-        items.push(MenuItem::Standard(StandardItem {
-            label: gpu_label,
-            enabled: false,
-            ..Default::default()
-        }));
-
-        items.push(MenuItem::Standard(StandardItem {
-            label: format!("Active jobs: {}", state.active_jobs),
-            enabled: false,
-            ..Default::default()
-        }));
-
-        items.push(MenuItem::Standard(StandardItem {
-            label: format!("Server: {}", state.server_url),
-            enabled: false,
-            ..Default::default()
-        }));
-
-        items
+        tray_menu::labels(&self.state)
+            .into_iter()
+            .map(|label| {
+                MenuItem::Standard(StandardItem {
+                    label,
+                    enabled: false,
+                    ..Default::default()
+                })
+            })
+            .collect()
     }
 }

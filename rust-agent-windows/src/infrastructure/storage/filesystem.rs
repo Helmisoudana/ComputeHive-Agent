@@ -133,7 +133,11 @@ impl WorkspacePort for FsWorkspace {
     async fn write_job_config(&self, job_dir: &Path, l: &LaunchJob) -> Result<()> {
         // Job utilisateur : sa config est écrite telle quelle.
         let bytes = if l.is_user_job() {
-            l.config_json.clone().into_bytes()
+            if l.config_json.trim().is_empty() {
+                b"{}".to_vec()
+            } else {
+                l.config_json.clone().into_bytes()
+            }
         } else {
             serde_json::to_vec_pretty(&serde_json::json!({
                 "job_id": l.job_id,

@@ -63,6 +63,13 @@ mod tests {
                 result: None
             })
         );
+        assert_eq!(
+            parse_line("DONE accuracy=0.95 result=checkpoints/epoch_8.pth"),
+            Some(ProcessEvent::Done {
+                accuracy: Some(0.95),
+                result: Some("checkpoints/epoch_8.pth".into())
+            })
+        );
     }
 
     #[test]

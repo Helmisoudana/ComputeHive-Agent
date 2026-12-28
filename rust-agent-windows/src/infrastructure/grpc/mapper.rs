@@ -152,6 +152,10 @@ pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
             message,
             accuracy,
             last_checkpoint_epoch,
+            log_tail,
+            result_key,
+            result_sha256,
+            result_size_bytes,
         } => {
             let outcome = match status.as_str() {
                 "completed" | "succeeded" => pb::Outcome::Succeeded,
@@ -169,16 +173,20 @@ pub fn to_pb(env: Envelope, info: &MachineInfo) -> pb::AgentMessage {
             };
 
             P::Finished(pb::Finished {
+                log_tail: if outcome == pb::Outcome::Failed {
+                    log_tail
+                } else {
+                    String::new()
+                },
                 job_id: job.job_id,
                 attempt_id: job.attempt_id,
                 outcome: outcome as i32,
                 accuracy,
                 error,
                 last_checkpoint_epoch,
-                // Le serveur n'a pas encore de route de dépôt des résultats.
-                result_key: String::new(),
-                result_sha256: String::new(),
-                result_size_bytes: 0,
+                result_key,
+                result_sha256,
+                result_size_bytes: result_size_bytes as i64,
             })
         }
 
@@ -214,8 +222,8 @@ pub fn from_pb(message: pb::ServerCommand) -> Option<ServerMsg> {
         // -------------------------------------------------
         P::Registered(registered) => ServerMsg::Registered {
             heartbeat_interval_ms: i64::from(registered.heartbeat_interval_seconds) * 1000,
-
             lease_ms: i64::from(registered.lease_ttl_seconds) * 1000,
+            storage_url: registered.storage_url,
         },
 
         // -------------------------------------------------

@@ -35,6 +35,14 @@ pub enum AgentMsg {
         message: String,
         accuracy: f64,
         last_checkpoint_epoch: i32,
+        #[serde(default)]
+        log_tail: String,
+        #[serde(default)]
+        result_key: String,
+        #[serde(default)]
+        result_sha256: String,
+        #[serde(default)]
+        result_size_bytes: u64,
     },
     CommandAck {
         command_id: String,
@@ -62,6 +70,7 @@ pub enum ServerMsg {
     Registered {
         heartbeat_interval_ms: i64,
         lease_ms: i64,
+        storage_url: String,
     },
     Launch(LaunchJob),
     Stop(StopJob),

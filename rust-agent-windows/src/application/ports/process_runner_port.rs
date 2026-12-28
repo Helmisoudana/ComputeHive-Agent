@@ -9,6 +9,8 @@ use tokio::sync::mpsc;
 /// Ce qu'il faut pour lancer l'entraînement (contrat Python <-> agent).
 #[derive(Debug, Clone)]
 pub struct ProcessSpec {
+    /// Interpréteur sélectionné pour ce job (venv si requirements.txt existe).
+    pub python: PathBuf,
     pub work_dir: PathBuf,
     pub entrypoint: PathBuf,
     pub arguments: Vec<String>,
@@ -37,6 +39,7 @@ pub enum ProcessEvent {
         success: bool,
         code: Option<i32>,
         stderr_tail: String,
+        log_tail: String,
     },
 }
 

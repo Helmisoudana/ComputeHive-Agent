@@ -110,6 +110,7 @@ message Finished {
   string  result_key        = 7;
   string  result_sha256     = 8;
   int64   result_size_bytes = 9;
+  string log_tail = 10;  // si FAILED : fin de stdout/stderr, 32 Ko max
 }
 
 enum Outcome {
@@ -155,6 +156,9 @@ message Registered {
   string machine_id                 = 1;
   int32  heartbeat_interval_seconds = 2;  // 10 par défaut
   int32  lease_ttl_seconds          = 3;  // 30 par défaut : délai au-delà duquel la machine est DEAD
+  // URL HTTP de base du stockage (checkpoints, fichiers, résultats), ex. "http://serveur:8081".
+  // Vide : l'agent garde l'URL de sa propre configuration.
+  string storage_url                = 4;
 }
 
 message LaunchJob {

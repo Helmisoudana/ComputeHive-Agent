@@ -13,6 +13,7 @@ use crate::infrastructure::grpc::grpc_client::GrpcServer;
 use crate::infrastructure::monitoring::cpu_monitor::SysMonitor;
 use crate::infrastructure::p2p::transfer::P2p;
 use crate::infrastructure::process::python_runner::PythonRunner;
+use crate::infrastructure::security::credentials::validate_secret;
 use crate::infrastructure::storage::artifact_cache::FsArtifacts;
 use crate::infrastructure::storage::filesystem::FsWorkspace;
 use crate::infrastructure::storage::http_storage::HttpStorage;
@@ -73,21 +74,42 @@ async fn shutdown_signal() {
         }
     }
 
-    #[cfg(not(unix))]
+    // Équivalents Windows de SIGTERM : fermeture de la console, Ctrl+Break, arrêt du PC.
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+
+        match (ctrl_close(), ctrl_break(), ctrl_shutdown()) {
+            (Ok(mut close), Ok(mut brk), Ok(mut shutdown)) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = close.recv() => {}
+                    _ = brk.recv() => {}
+                    _ = shutdown.recv() => {}
+                }
+            }
+
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
     }
 }
 
 pub async fn run(cfg: Config) -> Result<()> {
-    if cfg.ticket_secret.trim().is_empty() {
+    if !validate_secret(&cfg.ticket_secret) {
         bail!("AGENT_TICKET_SECRET ne doit pas être vide");
     }
 
     if cfg.ticket_secret == "change-me" {
         warn!(
-            "AGENT_TICKET_SECRET utilise la valeur par défaut : \
-             change-me. À changer en production."
+            "AGENT_TICKET_SECRET utilise la valeur par défaut : change-me ; à remplacer si le P2P authentifié est activé"
+        );
+    }
+
+    if cfg.p2p_advertise_host == "127.0.0.1" || cfg.p2p_advertise_host == "localhost" {
+        warn!(
+            "AGENT_P2P_HOST annonce une adresse loopback ; les autres agents ne pourront pas joindre ce worker à distance"
         );
     }
 
@@ -101,6 +123,17 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let info = monitor.info().await;
 
+    let storage = Arc::new(HttpStorage::new(
+        cfg.storage_base(),
+        cfg.agents_token.clone(),
+        cfg.clone(),
+        store.clone(),
+    )?);
+
+    if cfg.validate_storage {
+        info!("la validation de l'API stockage sera faite après Register, une fois l'URL annoncée par le serveur appliquée");
+    }
+
     let p2p = Arc::new(P2p::new(cfg.clone(), store.clone()));
 
     let ports = Ports {
@@ -108,12 +141,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 
         monitor,
 
-        storage: Arc::new(HttpStorage::new(
-            cfg.storage_base(),
-            cfg.agents_token.clone(),
-            cfg.clone(),
-            store.clone(),
-        )?),
+        storage,
 
         runner: Arc::new(PythonRunner::new(cfg.python.clone())),
 
@@ -152,7 +180,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Rejeu de l'outbox.
     tokio::spawn(outbox_loop(ctx.clone()));
 
-    // System Tray KDE Plasma.
+    // Icône de la barre système.
     let tray_task = tokio::spawn({
         let tray_ctx = ctx.clone();
 
@@ -162,8 +190,6 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
         }
     });
-
-    info!("ComputeHive System Tray démarré");
 
     tokio::select! {
         _ = session_loop(ctx.clone()) => {}

@@ -3,3 +3,9 @@
 /.git/
 /CORRECTIFS.md
 /CORRECTIONS_APPLIQUEES.md
+/agent-data/
+/.venv/
+# Secrets locaux
+.env
+.env.*
+!.env.example
